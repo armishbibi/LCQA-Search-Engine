@@ -2,35 +2,33 @@
 from src.tokenizer import tokenize_text, tokenize_document
 
 
-# Test 1: Basic tokenization
-text = "What is Zakat in Islam?"
-
-result = tokenize_text(text)
-
-print("Test 1:", result)
+def test_basic_tokenization():
+    result = tokenize_text("What is Zakat in Islam?")
+    assert result == ["what", "is", "zakat", "in", "islam"]
 
 
-# Test 2: Punctuation and capitalization
-text = "ZAKAT, Charity! ISLAM?"
-
-result = tokenize_text(text)
-
-print("Test 2:", result)
+def test_punctuation_and_capitalization():
+    result = tokenize_text("ZAKAT, Charity! ISLAM?")
+    assert result == ["zakat", "charity", "islam"]
 
 
-# Test 3: Complete document
-sample_document = {
-    "doc_id": 1,
-    "title": "What is Zakat?",
-    "content": "Zakat is an obligatory form of charity.",
-    "context": "Zakat is mentioned in the Holy Quran."
-}
-
-result = tokenize_document(sample_document)
-
-print("\nTest 3: Complete document")
-print(result)
+def test_empty_or_invalid_input():
+    assert tokenize_text("") == []
+    assert tokenize_text(None) == []
 
 
-# Test 4: Empty or invalid input
-print("\nTest 4:", tokenize_text(None))
+def test_complete_document():
+    document = {
+        "doc_id": 1,
+        "title": "What is Zakat?",
+        "content": "Zakat is obligatory charity.",
+        "context": "Zakat is mentioned in Quran."
+    }
+
+    result = tokenize_document(document)
+
+    assert result["doc_id"] == 1
+    assert result["title"] == ["what", "is", "zakat"]
+    assert result["content"] == [
+        "zakat", "is", "obligatory", "charity"
+    ]

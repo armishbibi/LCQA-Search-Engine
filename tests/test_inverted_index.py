@@ -5,61 +5,79 @@ from src.forward_index import ForwardIndex
 from src.inverted_index import InvertedIndex
 
 
-documents = [
-    {
-        "doc_id": 1,
-        "title": "What is Zakat?",
-        "content": "Zakat is charity. Zakat is important.",
-        "context": "Zakat is mentioned in Quran."
-    },
-    {
-        "doc_id": 2,
-        "title": "What is Salah?",
-        "content": "Salah is prayer.",
-        "context": "Salah is mentioned in Islam."
-    }
-]
+def test_inverted_index_generation():
+    documents = [
+        {
+            "doc_id": 1,
+            "title": "What is Zakat?",
+            "content": "Zakat is charity.",
+            "context": "Zakat is important."
+        },
+        {
+            "doc_id": 2,
+            "title": "What is Salah?",
+            "content": "Salah is prayer.",
+            "context": "Salah is important."
+        }
+    ]
 
-# Step 1: Tokenize documents
-tokenized_documents = [
-    tokenize_document(doc) for doc in documents
-]
+    tokenized = [tokenize_document(doc) for doc in documents]
 
-# Step 2: Build Lexicon
-lexicon = Lexicon()
+    lexicon = Lexicon()
 
-for doc in tokenized_documents:
-    for field in ["title", "content", "context"]:
-        lexicon.add_terms(doc[field])
+    for doc in tokenized:
+        for field in ["title", "content", "context"]:
+            lexicon.add_terms(doc[field])
 
-# Step 3: Build Forward Index
-forward_index = ForwardIndex(lexicon)
+    forward = ForwardIndex(lexicon)
 
-for doc in tokenized_documents:
-    forward_index.add_document(doc)
+    for doc in tokenized:
+        forward.add_document(doc)
 
-# Step 4: Build Inverted Index
-inverted_index = InvertedIndex()
-inverted_index.build(forward_index)
+    inverted = InvertedIndex()
+    inverted.build(forward)
 
-# Step 5: Display Inverted Index
-print("INVERTED INDEX:")
+    zakat_id = lexicon.get_term_id("zakat")
+    postings = inverted.search(zakat_id)
 
-for term_id, postings in inverted_index.get_all().items():
-    term = lexicon.get_term(term_id)
-    print(f"\n{term} (ID: {term_id}):")
+    assert 1 in postings
+    assert 2 not in postings
+    assert postings[1]["title"] == [2]
+    assert postings[1]["content"] == [0]
 
-    for doc_id, fields in postings.items():
-        print(f"Document {doc_id}: {fields}")
 
-# Step 6: Search for Zakat
-zakat_id = lexicon.get_term_id("zakat")
+def test_common_term_appears_in_multiple_documents():
+    documents = [
+        {
+            "doc_id": 1,
+            "title": "Islam",
+            "content": "Islam is important.",
+            "context": ""
+        },
+        {
+            "doc_id": 2,
+            "title": "Islam",
+            "content": "Islam teaches peace.",
+            "context": ""
+        }
+    ]
 
-print("\nSEARCH RESULTS FOR ZAKAT:")
-print(inverted_index.search(zakat_id))
+    tokenized = [tokenize_document(doc) for doc in documents]
 
-# Verification
-assert 1 in inverted_index.search(zakat_id)
-assert 2 not in inverted_index.search(zakat_id)
+    lexicon = Lexicon()
 
-print("\nAll tests passed!")
+    for doc in tokenized:
+        for field in ["title", "content", "context"]:
+            lexicon.add_terms(doc[field])
+
+    forward = ForwardIndex(lexicon)
+
+    for doc in tokenized:
+        forward.add_document(doc)
+
+    inverted = InvertedIndex()
+    inverted.build(forward)
+
+    islam_id = lexicon.get_term_id("islam")
+
+    assert set(inverted.search(islam_id).keys()) == {1, 2}

@@ -1,37 +1,36 @@
 
 from src.lexicon import Lexicon
 
-# Create a Lexicon object
-lexicon = Lexicon()
 
-# First document tokens
-document1 = ["what", "is", "zakat", "in", "islam"]
+def test_add_terms():
+    lexicon = Lexicon()
 
-# Second document tokens
-document2 = ["zakat", "is", "an", "obligatory", "charity"]
+    ids = lexicon.add_terms(["what", "is", "zakat"])
 
-# Add first document
-ids1 = lexicon.add_terms(document1)
+    assert ids == [0, 1, 2]
+    assert lexicon.next_id == 3
 
-# Add second document
-ids2 = lexicon.add_terms(document2)
 
-print("Document 1 IDs:", ids1)
-print("Document 2 IDs:", ids2)
+def test_duplicate_terms():
+    lexicon = Lexicon()
 
-print("\nTerm to ID:")
-print(lexicon.term_to_id)
+    first_id = lexicon.add_term("zakat")
+    second_id = lexicon.add_term("zakat")
 
-print("\nID to Term:")
-print(lexicon.id_to_term)
+    assert first_id == second_id
+    assert lexicon.next_id == 1
 
-# Test lookups
-print("\nID of zakat:", lexicon.get_term_id("zakat"))
-print("Term with ID 3:", lexicon.get_term(3))
 
-# Check duplicate handling
-print("\nAdding zakat again:")
-print(lexicon.add_term("zakat"))
+def test_term_lookup():
+    lexicon = Lexicon()
+    lexicon.add_terms(["zakat", "charity"])
 
-# Total unique terms
-print("\nTotal unique terms:", lexicon.next_id)
+    assert lexicon.get_term_id("zakat") == 0
+    assert lexicon.get_term(1) == "charity"
+
+
+def test_unknown_term():
+    lexicon = Lexicon()
+
+    assert lexicon.get_term_id("unknown") is None
+    assert lexicon.get_term(100) is None
