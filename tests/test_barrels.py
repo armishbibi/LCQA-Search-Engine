@@ -1,82 +1,83 @@
 
-import tempfile
+import pytest
 
-from src.tokenizer import tokenize_document
-from src.lexicon import Lexicon
-from src.forward_index import ForwardIndex
-from src.inverted_index import InvertedIndex
 from src.barrels import BarrelIndex
 
 
-documents = [
-    {
-        "doc_id": 1,
-        "title": "What is Zakat?",
-        "content": "Zakat is obligatory charity. Zakat is important.",
-        "context": "Zakat is mentioned in Quran."
-    },
-    {
-        "doc_id": 2,
-        "title": "What is Salah?",
-        "content": "Salah is an important prayer.",
-        "context": "Salah is mentioned in Islam."
+class FakeInvertedIndex:
+    def get_all(self):
+        return {
+            0: {1: {"title": [0]}},
+            1: {1: {"content": [0]}},
+            2: {2: {"title": [0]}},
+            3: {2: {"content": [0]}},
+            4: {3: {"title": [0]}}
+        }
+
+
+def test_barrel_id_calculation():
+    barrels = BarrelIndex(terms_per_barrel=2)
+
+    assert barrels.get_barrel_id(0) == 0
+    assert barrels.get_barrel_id(1) == 0
+    assert barrels.get_barrel_id(2) == 1
+    assert barrels.get_barrel_id(4) == 2
+
+
+def test_divide_inverted_index_into_barrels():
+    barrels = BarrelIndex(terms_per_barrel=2)
+    barrels.build(FakeInvertedIndex())
+
+    assert len(barrels.barrels) == 3
+    assert list(barrels.barrels[0].keys()) == [0, 1]
+    assert list(barrels.barrels[1].keys()) == [2, 3]
+    assert list(barrels.barrels[2].keys()) == [4]
+
+
+def test_save_barrels_to_separate_files(tmp_path):
+    barrels = BarrelIndex(terms_per_barrel=2)
+    barrels.build(FakeInvertedIndex())
+
+    barrels.save(str(tmp_path))
+
+    assert (tmp_path / "barrel_0.json").exists()
+    assert (tmp_path / "barrel_1.json").exists()
+    assert (tmp_path / "barrel_2.json").exists()
+
+
+def test_load_only_required_barrel(tmp_path):
+    barrels = BarrelIndex(terms_per_barrel=2)
+    barrels.build(FakeInvertedIndex())
+    barrels.save(str(tmp_path))
+
+    # Fresh object simulates a new program session
+    disk_barrels = BarrelIndex(terms_per_barrel=2)
+
+    results = disk_barrels.search(2, str(tmp_path))
+
+    assert results == {2: {"title": [0]}}
+    assert list(disk_barrels.loaded_barrels.keys()) == [1]
+
+
+def test_repeated_search_uses_cached_barrel(tmp_path):
+    barrels = BarrelIndex(terms_per_barrel=2)
+    barrels.build(FakeInvertedIndex())
+    barrels.save(str(tmp_path))
+
+    disk_barrels = BarrelIndex(terms_per_barrel=2)
+
+    first_result = disk_barrels.search(2, str(tmp_path))
+    second_result = disk_barrels.search(3, str(tmp_path))
+
+    assert first_result == second_result or second_result == {
+        2: {"content": [0]}
     }
-]
 
-# Step 1: Tokenize documents
-tokenized_documents = [
-    tokenize_document(doc) for doc in documents
-]
-
-# Step 2: Build Lexicon
-lexicon = Lexicon()
-
-for doc in tokenized_documents:
-    for field in ["title", "content", "context"]:
-        lexicon.add_terms(doc[field])
-
-# Step 3: Build Forward Index
-forward_index = ForwardIndex(lexicon)
-
-for doc in tokenized_documents:
-    forward_index.add_document(doc)
-
-# Step 4: Build Inverted Index
-inverted_index = InvertedIndex()
-inverted_index.build(forward_index)
-
-# Step 5: Build Barrels
-barrels = BarrelIndex(terms_per_barrel=3)
-barrels.build(inverted_index)
-
-print("BARREL INFORMATION:")
-
-for barrel_id, data in barrels.barrels.items():
-    print(f"Barrel {barrel_id}: {list(data.keys())}")
-
-# Step 6: Save and test loading from disk
-with tempfile.TemporaryDirectory() as temp_dir:
-
-    barrels.save(temp_dir)
-
-    # Create a fresh object to simulate a new program session
-    disk_barrels = BarrelIndex(terms_per_barrel=3)
-
-    # Search for Zakat
-    zakat_id = lexicon.get_term_id("zakat")
-
-    results = disk_barrels.search(zakat_id, temp_dir)
-
-    print("\nSEARCH RESULTS FOR ZAKAT:")
-    print(results)
-
-    assert 1 in results
-    assert "title" in results[1]
-    assert "content" in results[1]
-
-    # Only one barrel should have been loaded
+    # Both terms belong to barrel 1.
+    # The barrel should only be loaded once.
     assert len(disk_barrels.loaded_barrels) == 1
 
-    print("\nBarrels loaded:", len(disk_barrels.loaded_barrels))
 
-print("\nAll tests passed!")
+def test_invalid_barrel_size():
+    with pytest.raises(ValueError):
+        BarrelIndex(terms_per_barrel=0)

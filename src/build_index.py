@@ -10,11 +10,11 @@ from src.barrels import BarrelIndex
 
 
 # File locations
-DATA_PATH = "data/sample/sample_documents.jsonl"
+DATA_PATH = "data/processed/documents.jsonl"
+MAX_DOCUMENTS = None
 INDEX_PATH = "indexes"
 
-# First integration test: only 500 documents
-MAX_DOCUMENTS = 500
+
 
 # Maximum number of terms in each barrel
 TERMS_PER_BARREL = 1000
