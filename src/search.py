@@ -48,6 +48,11 @@ class Searcher:
         self.barrel_dir = barrel_dir
         self.max_cached_barrels = max_cached_barrels
 
+        # A BarrelIndex read from disk needs the saved barrel ranges so that
+        # get_barrel_id() (used below to group terms) points at the right file
+        if not barrel_index.barrels:
+            barrel_index.load_ranges(barrel_dir)
+
     def get_postings(self, term_id):
         """
         Returns doc_id -> field_name -> positions for one term.
