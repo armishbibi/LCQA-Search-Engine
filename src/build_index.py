@@ -1,12 +1,13 @@
 
 import json
 import os
+import time
 
 from src.tokenizer import tokenize_document
 from src.lexicon import Lexicon
 from src.forward_index import ForwardIndex
 from src.inverted_index import InvertedIndex
-from src.barrels import BarrelIndex
+from src.barrels import BarrelIndex, count_positions
 
 
 # File locations
@@ -18,6 +19,10 @@ INDEX_PATH = "indexes"
 
 # Maximum number of terms in each barrel
 TERMS_PER_BARREL = 1000
+
+# Maximum number of positions in each barrel (about 2 MB of JSON).
+# Stops common words from making one barrel much bigger than the rest.
+MAX_POSITIONS_PER_BARREL = 150000
 
 
 def load_documents(filepath, limit=None):
@@ -61,6 +66,8 @@ def load_documents(filepath, limit=None):
 
 
 def build_indexes():
+
+    start_time = time.perf_counter()
 
     print("Loading documents...")
 
@@ -129,31 +136,45 @@ def build_indexes():
 
     print("Building barrels...")
 
-    barrels = BarrelIndex(TERMS_PER_BARREL)
+    barrels = BarrelIndex(TERMS_PER_BARREL, MAX_POSITIONS_PER_BARREL)
     barrels.build(inverted_index)
 
     barrel_directory = os.path.join(INDEX_PATH, "barrels")
     barrels.save(barrel_directory)
 
     # Save lexicon for later use
-    os.makedirs(INDEX_PATH, exist_ok=True)
+    lexicon.save(os.path.join(INDEX_PATH, "lexicon.json"))
 
-    lexicon_data = {
-        "term_to_id": lexicon.term_to_id,
-        "id_to_term": lexicon.id_to_term
+    # Size of every barrel, counted in positions
+    barrel_sizes = [
+        sum(count_positions(postings) for postings in barrel.values())
+        for barrel in barrels.barrels.values()
+    ]
+
+    # Save basic facts about the index. The search side needs the
+    # document count for IDF.
+    index_info = {
+        "total_docs": len(documents),
+        "unique_terms": len(lexicon.term_to_id),
+        "num_barrels": len(barrels.barrels),
+        "terms_per_barrel": TERMS_PER_BARREL,
+        "max_positions_per_barrel": MAX_POSITIONS_PER_BARREL
     }
 
     with open(
-        os.path.join(INDEX_PATH, "lexicon.json"),
+        os.path.join(INDEX_PATH, "index_info.json"),
         "w",
         encoding="utf-8"
     ) as file:
-        json.dump(lexicon_data, file, ensure_ascii=False)
+        json.dump(index_info, file, indent=2)
 
     print("\nIndex building completed successfully!")
     print("Documents indexed:", len(documents))
     print("Unique terms:", len(lexicon.term_to_id))
     print("Number of barrels:", len(barrels.barrels))
+    print("Largest barrel (positions):", max(barrel_sizes, default=0))
+    print("Smallest barrel (positions):", min(barrel_sizes, default=0))
+    print(f"Time taken: {time.perf_counter() - start_time:.1f} s")
 
 
 if __name__ == "__main__":
