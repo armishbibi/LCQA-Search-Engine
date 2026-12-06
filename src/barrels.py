@@ -36,7 +36,7 @@ class BarrelIndex:
 
         terms_per_barrel:         maximum number of terms in one barrel
         max_positions_per_barrel: maximum number of positions in one barrel
-                                  (about 2 MB of JSON). None means no limit.
+                                  ( helps keep barrel files reasonably sized). None means no limit.
 
         Term IDs are given in first-seen order, so very common words
         ("the", "of", "and") have small IDs. With a fixed number of terms per
