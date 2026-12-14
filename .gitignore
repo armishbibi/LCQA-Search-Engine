@@ -18,3 +18,5 @@ indexes/
 # Operating system
 .DS_Store
 Thumbs.db
+test_incremental/run_data/
+test_incremental/__pycache__/
