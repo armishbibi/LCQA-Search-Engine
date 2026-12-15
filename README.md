@@ -1,10 +1,8 @@
 # Islamic QA Search Engine
 
-**Course:** CS-250 – Data Structures and Algorithms  
-**Institution:** NUST SEECS  
-**Project:** Islamic Question Answering Search Engine
 
-## 1. Project Overview
+
+## 1. Overview
 
 The Islamic QA Search Engine is a search system built using the LCQA-Islamic dataset. It allows users to search Islamic question-answering documents using keywords.
 
