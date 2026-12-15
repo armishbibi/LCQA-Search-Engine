@@ -8,10 +8,11 @@ from src.lexicon import Lexicon
 from src.forward_index import ForwardIndex
 from src.inverted_index import InvertedIndex
 from src.barrels import BarrelIndex, count_positions
+from src.semantic import SemanticIndex
 
 
 # File locations
-DATA_PATH = "data/processed/documents.jsonl"
+DATA_PATH = "data/sample/documents.jsonl"
 MAX_DOCUMENTS = None
 INDEX_PATH = "indexes"
 
@@ -144,6 +145,11 @@ def build_indexes():
 
     # Save lexicon for later use
     lexicon.save(os.path.join(INDEX_PATH, "lexicon.json"))
+
+    print("Building semantic index...")
+    semantic_index = SemanticIndex()
+    semantic_index.build(tokenized_documents)
+    semantic_index.save(os.path.join(INDEX_PATH, "semantic_index.npz"))
 
     # Size of every barrel, counted in positions
     barrel_sizes = [

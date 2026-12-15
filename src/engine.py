@@ -22,8 +22,12 @@ import time
 from src.barrels import BarrelIndex
 from src.lexicon import Lexicon
 from src.query_processor import QueryProcessor
-from src.ranking import Ranker
+from src.ranking import Ranker, combine_hybrid_scores
 from src.search import MATCH_ALL, MATCH_ANY, Searcher
+from src.semantic import SemanticIndex
+
+MATCH_SEMANTIC = "semantic"
+MATCH_HYBRID = "hybrid"
 
 
 class SearchEngine:
@@ -55,12 +59,85 @@ class SearchEngine:
         self.searcher = Searcher(self.barrel_index, self.barrel_dir, max_cached_barrels)
         self.ranker = Ranker(self.info["total_docs"])
 
-    def search(self, query, mode=MATCH_ALL, top_k=10):
+        semantic_path = os.path.join(index_dir, "semantic_index.npz")
+        self.semantic_index = (
+            SemanticIndex.load(semantic_path)
+            if os.path.exists(semantic_path)
+            else None
+        )
+
+    def search(self, query, mode=MATCH_ALL, top_k=10, hybrid_alpha=0.5):
         """
         Runs one query. Returns the ranked results and what the query used.
+
+        mode:
+            MATCH_ALL ("all"):      lexical AND search
+            MATCH_ANY ("any"):      lexical OR search
+            MATCH_SEMANTIC ("semantic"): Word2Vec/FastText cosine similarity
+            MATCH_HYBRID ("hybrid"):     combined lexical + semantic ranking
         """
 
         start_time = time.perf_counter()
+
+        if mode == MATCH_SEMANTIC:
+            if self.semantic_index is None:
+                raise FileNotFoundError(
+                    "semantic_index.npz not found. Rebuild the index first: "
+                    "python -m src.build_index"
+                )
+            processed = self.query_processor.process(query)
+            ranked = self.semantic_index.search(query, top_k=top_k)
+            elapsed_ms = (time.perf_counter() - start_time) * 1000
+            return {
+                "query": query,
+                "results": ranked,
+                "total_matches": len(ranked),
+                "unknown_terms": processed.unknown_terms,
+                "barrels_used": [],
+                "time_ms": elapsed_ms,
+            }
+
+        if mode == MATCH_HYBRID:
+            processed = self.query_processor.process(query)
+            found = self.searcher.search(processed.term_ids, MATCH_ANY)
+            lex_limit = max(top_k * 5, 100) if top_k is not None else None
+            lexical_ranked = self.ranker.rank(found, top_k=lex_limit)
+
+            if self.semantic_index is not None:
+                sem_top = self.semantic_index.search(query, top_k=lex_limit)
+                sem_scores = dict(sem_top)
+                missing_lex_ids = [
+                    doc_id for doc_id, _ in lexical_ranked
+                    if doc_id not in sem_scores
+                ]
+                if missing_lex_ids:
+                    sem_scores.update(
+                        self.semantic_index.score_documents(query, doc_ids=missing_lex_ids)
+                    )
+                ranked = combine_hybrid_scores(
+                    lexical_ranked,
+                    sem_scores,
+                    alpha=hybrid_alpha,
+                    top_k=top_k,
+                )
+                total_matches = len(found.matches) or len(ranked)
+            else:
+                ranked = lexical_ranked[:top_k] if top_k is not None else lexical_ranked
+                total_matches = len(found.matches)
+
+            elapsed_ms = (time.perf_counter() - start_time) * 1000
+            barrels_used = sorted({
+                self.barrel_index.get_barrel_id(term_id)
+                for term_id in processed.term_ids
+            })
+            return {
+                "query": query,
+                "results": ranked,
+                "total_matches": total_matches,
+                "unknown_terms": processed.unknown_terms,
+                "barrels_used": barrels_used,
+                "time_ms": elapsed_ms,
+            }
 
         processed = self.query_processor.process(query)
         found = self.searcher.search(processed.term_ids, mode)
@@ -123,6 +200,10 @@ def main():
     parser.add_argument("query", help="words to search for")
     parser.add_argument("--any", action="store_true",
                         help="match documents with any word (default: all words)")
+    parser.add_argument("--semantic", action="store_true",
+                        help="semantic search using Word2Vec/FastText embeddings")
+    parser.add_argument("--hybrid", action="store_true",
+                        help="hybrid lexical + semantic search")
     parser.add_argument("--top", type=int, default=10, help="number of results")
     parser.add_argument("--index", default="indexes", help="index folder")
     parser.add_argument("--docs", help="documents.jsonl, to show result titles")
@@ -135,7 +216,14 @@ def main():
     print(f"Loaded lexicon ({len(engine.lexicon.term_to_id)} terms) and "
           f"barrel ranges ({engine.info['num_barrels']} barrels) in {load_ms:.0f} ms")
 
-    mode = MATCH_ANY if args.any else MATCH_ALL
+    if args.semantic:
+        mode = MATCH_SEMANTIC
+    elif args.hybrid:
+        mode = MATCH_HYBRID
+    elif args.any:
+        mode = MATCH_ANY
+    else:
+        mode = MATCH_ALL
     output = engine.search(args.query, mode, args.top)
 
     if output["unknown_terms"]:

@@ -4,7 +4,7 @@ import json
 
 from src.document_adder import DocumentAdder
 from src.preprocessing import transform_record
-from src.engine import SearchEngine
+from src.engine import MATCH_HYBRID, MATCH_SEMANTIC, SearchEngine
 from src.search import MATCH_ALL, MATCH_ANY
 from frontend.document_store import DocumentStore
 from frontend.results import render_results
@@ -85,7 +85,12 @@ with st.form("search_form"):
     with col1:
         search_mode = st.selectbox(
             "Search mode",
-            ["AND (all words)", "OR (any word)"]
+            [
+                "AND (all words)",
+                "OR (any word)",
+                "Hybrid (Lexical + Semantic)",
+                "Semantic (Word2Vec / FastText)",
+            ]
         )
 
     with col2:
@@ -119,11 +124,13 @@ if search_button:
 
     else:
 
-        mode = (
-            MATCH_ALL
-            if search_mode == "AND (all words)"
-            else MATCH_ANY
-        )
+        mode_map = {
+            "AND (all words)": MATCH_ALL,
+            "OR (any word)": MATCH_ANY,
+            "Hybrid (Lexical + Semantic)": MATCH_HYBRID,
+            "Semantic (Word2Vec / FastText)": MATCH_SEMANTIC,
+        }
+        mode = mode_map.get(search_mode, MATCH_ALL)
 
         try:
 
