@@ -158,10 +158,7 @@ class BarrelIndex:
 
     def load_ranges(self, directory="indexes/barrels"):
         """
-        Loads the barrel ranges saved by save().
-
-        Does nothing if the ranges are already known. Returns True if
-        ranges are available afterwards, False if the file does not exist.
+        Loads the barrel ranges and settings saved by save().
         """
 
         if self.barrel_starts:
@@ -176,6 +173,16 @@ class BarrelIndex:
             ranges = json.load(file)
 
         self.barrel_starts = ranges["barrel_starts"]
+
+        self.terms_per_barrel = ranges.get(
+            "terms_per_barrel",
+            self.terms_per_barrel
+        )
+
+        self.max_positions_per_barrel = ranges.get(
+            "max_positions_per_barrel",
+            self.max_positions_per_barrel
+        )
 
         return True
 
@@ -211,6 +218,122 @@ class BarrelIndex:
 
         return restored_data
 
+    def add_term_postings(self, term_id, doc_id, fields, directory="indexes/barrels"):
+        """
+        Adds one document's postings for a term to its existing barrel.
+        """
+
+        os.makedirs(directory, exist_ok=True)
+
+        # Find the barrel assigned to this term
+        self.load_ranges(directory)
+        barrel_id = self.get_barrel_id(term_id)
+
+        # Get the existing barrel, either from memory or disk
+        if barrel_id in self.barrels:
+            barrel = self.barrels[barrel_id]
+
+        elif barrel_id in self.loaded_barrels:
+            barrel = self.loaded_barrels[barrel_id]
+
+        else:
+            barrel = self.load_barrel(barrel_id, directory)
+
+        # Add this document's postings
+        barrel.setdefault(term_id, {})
+
+        if doc_id in barrel[term_id]:
+            raise ValueError(
+                f"Document {doc_id} already exists for term {term_id}"
+            )
+
+        barrel[term_id][doc_id] = fields.copy()
+
+        # Persist only the affected barrel
+        filepath = os.path.join(directory, f"barrel_{barrel_id}.json")
+
+        with open(filepath, "w", encoding="utf-8") as file:
+            json.dump(barrel, file, ensure_ascii=False)
+
+        # Keep the cached data synchronized
+        self.loaded_barrels[barrel_id] = barrel
+
+        return barrel_id
+
+    def add_new_term(self, term_id, doc_id, fields, directory="indexes/barrels"):
+        """
+        Adds a completely new term to the last barrel.
+        Creates another barrel if the current one is full.
+        """
+
+        os.makedirs(directory, exist_ok=True)
+        self.load_ranges(directory)
+
+        # New term IDs must be greater than every existing term ID.
+        if self.barrel_starts and term_id <= max(self.barrel_starts):
+            raise ValueError("New term ID must be greater than existing term IDs")
+
+        # Find the last barrel.
+        if not self.barrel_starts:
+            barrel_id = 0
+            self.barrel_starts.append(term_id)
+            self.barrels[barrel_id] = {}
+        else:
+            barrel_id = len(self.barrel_starts) - 1
+
+            if barrel_id in self.barrels:
+                barrel = self.barrels[barrel_id]
+            elif barrel_id in self.loaded_barrels:
+                barrel = self.loaded_barrels[barrel_id]
+            else:
+                barrel = self.load_barrel(barrel_id, directory)
+
+            positions_used = sum(
+                count_positions({tid: postings})
+                for tid, postings in barrel.items()
+            )
+
+            new_positions = sum(len(pos) for pos in fields.values())
+
+            barrel_is_full = (
+                len(barrel) >= self.terms_per_barrel
+                or (
+                    self.max_positions_per_barrel is not None
+                    and positions_used + new_positions > self.max_positions_per_barrel
+                )
+            )
+
+            if barrel_is_full:
+                barrel_id += 1
+                self.barrel_starts.append(term_id)
+                barrel = {}
+            else:
+                barrel[term_id] = {doc_id: fields.copy()}
+
+            self.barrels[barrel_id] = barrel
+
+        if term_id not in self.barrels[barrel_id]:
+            self.barrels[barrel_id][term_id] = {doc_id: fields.copy()}
+
+        # Save the updated barrel.
+        filepath = os.path.join(directory, f"barrel_{barrel_id}.json")
+
+        with open(filepath, "w", encoding="utf-8") as file:
+            json.dump(self.barrels[barrel_id], file, ensure_ascii=False)
+
+        # Update range metadata.
+        ranges = {
+            "barrel_starts": self.barrel_starts,
+            "terms_per_barrel": self.terms_per_barrel,
+            "max_positions_per_barrel": self.max_positions_per_barrel
+        }
+
+        with open(os.path.join(directory, RANGES_FILE), "w", encoding="utf-8") as file:
+            json.dump(ranges, file)
+
+        self.loaded_barrels[barrel_id] = self.barrels[barrel_id]
+
+        return barrel_id
     def search(self, term_id, directory="indexes/barrels"):
         """
         Finds a term by loading only its required barrel.
