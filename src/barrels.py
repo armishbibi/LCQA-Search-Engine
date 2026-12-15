@@ -204,15 +204,13 @@ class BarrelIndex:
 
         # JSON converts dictionary keys into strings.
         # Convert term IDs and document IDs back to integers.
-        restored_data = {}
-
-        for term_id, documents in data.items():
-
-            restored_data[int(term_id)] = {}
-
-            for doc_id, fields in documents.items():
-
-                restored_data[int(term_id)][int(doc_id)] = fields
+        restored_data = {
+            int(term_id): {
+                int(doc_id): fields
+                for doc_id, fields in documents.items()
+            }
+            for term_id, documents in data.items()
+        }
 
         self.loaded_barrels[barrel_id] = restored_data
 
