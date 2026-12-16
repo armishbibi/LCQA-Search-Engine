@@ -1,1 +1,3 @@
-pandasstreamlit
+numpy
+streamlit
+pytest

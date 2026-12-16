@@ -102,6 +102,18 @@ class DocumentAdder:
         # Update ranking statistics.
         self.engine.ranker.total_docs = self.engine.info["total_docs"]
 
+        # Update semantic index if loaded.
+        if getattr(self.engine, "semantic_index", None) is not None:
+            self.engine.semantic_index.add_document(
+                doc_id,
+                tokenized.get("title", []),
+                tokenized.get("content", []),
+                tokenized.get("context", []),
+            )
+            self.engine.semantic_index.save(
+                os.path.join(self.index_dir, "semantic_index.npz")
+            )
+
         return {
             "doc_id": doc_id,
             "new_terms": len(self.lexicon.term_to_id) - len(old_term_ids),

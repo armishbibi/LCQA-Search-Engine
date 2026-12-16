@@ -99,13 +99,32 @@ class Searcher:
 
         candidate_docs = self._select_documents(postings_by_term, mode)
 
-        matches = {}
+        if not candidate_docs:
+            return SearchResult(matches={}, doc_freqs=doc_freqs)
 
-        for doc_id in sorted(candidate_docs):
-            matches[doc_id] = {
-                term_id: postings[doc_id]
-                for term_id, postings in postings_by_term.items()
-                if doc_id in postings
+        if len(unique_ids) == 1:
+            term_id = unique_ids[0]
+            postings = postings_by_term[term_id]
+            matches = {
+                doc_id: {term_id: fields}
+                for doc_id, fields in postings.items()
+            }
+        elif mode == MATCH_ALL:
+            # Every candidate doc is guaranteed to be in every term's postings
+            items = list(postings_by_term.items())
+            matches = {
+                doc_id: {term_id: postings[doc_id] for term_id, postings in items}
+                for doc_id in candidate_docs
+            }
+        else:
+            items = list(postings_by_term.items())
+            matches = {
+                doc_id: {
+                    term_id: postings[doc_id]
+                    for term_id, postings in items
+                    if doc_id in postings
+                }
+                for doc_id in candidate_docs
             }
 
         return SearchResult(matches=matches, doc_freqs=doc_freqs)
