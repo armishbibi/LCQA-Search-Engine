@@ -328,12 +328,19 @@ def render_ranking_explanation():
 
     with st.expander("How are these results ranked?"):
         st.markdown(
-            "Each result's score is a field-weighted TF-IDF:\n\n"
-            "- for every query word, **idf = ln((N + 1) / (df + 1)) + 1**, "
-            "so rare words count more than common ones\n"
-            "- in each field the word gets **1 + ln(tf)**, so repeating a word "
-            "helps less and less\n"
-            "- field weights: **question 3.0, answer 1.0, context 0.5**\n\n"
+            "Each result's score combines three signals:\n\n"
+            "1. **Word frequency (BM25F).** For every query word, "
+            "**idf = ln(1 + (N − df + 0.5) / (df + 0.5))**, so rare words "
+            "count more than common ones. The word's count in each field is "
+            "weighted (**question 3.0, answer 1.0, context 0.5**) and divided "
+            "by the field's length relative to the average, then saturated "
+            "with **k1 = 1.2, b = 0.75**, so repeating a word helps less "
+            "and less.\n"
+            "2. **Word position.** The top 200 candidates get a bonus when "
+            "the query words appear close together (within 5 words) and "
+            "when they appear near the start of the question or answer.\n"
+            "3. **Metadata.** A small bonus for fuller answers, based on "
+            "the document's answer length.\n\n"
             "Ties go to the lower document ID. The bar next to each score "
             "compares it with the top result."
         )
