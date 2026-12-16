@@ -1,16 +1,32 @@
 """
-Semantic search using Word2Vec-equivalent SPPMI-SVD & FastText subword
-embeddings (pure NumPy, no transformers/LLMs).
+Semantic search with Word2Vec word embeddings (no transformers / LLMs).
 
-Uses Shifted Positive Pointwise Mutual Information (SPPMI) matrix
-factorization via Randomized SVD — mathematically equivalent to Word2Vec
-Skip-gram with Negative Sampling (Levy & Goldberg, 2014) — combined with
-FastText-style character n-gram subword vectors for out-of-vocabulary and
-morphological generalization.
+Word vectors
+    Trained on the indexed collection with gensim's Word2Vec (negative
+    sampling; CBOW for the full collection, skip-gram for small ones). Words used in similar contexts get similar vectors,
+    so "salah" ends up close to "prayer" and "sadaqah" close to "charity".
+
+Unknown words (FastText-style fallback)
+    Every word vector is also added to buckets of its character n-grams
+    ("<pr", "pra", "ray", ...). A word missing from the vocabulary (a typo,
+    a rare inflection) gets the average of its n-gram buckets, so "praying"
+    still lands near "prayer".
+
+Documents and queries
+    A document vector is the IDF-weighted, field-weighted sum of its word
+    vectors (title > content > context), normalised to unit length. A query
+    is encoded the same way and documents are ranked by cosine similarity,
+    which is a single matrix-vector product over all documents.
+
+Scale
+    For the full collection the model streams a corpus file from disk
+    (gensim corpus_file mode, all CPU cores), and document vectors are built
+    from the forward index in chunks, so RAM stays well under 2 GB.
 """
 
 import json
 import math
+import os
 import zlib
 from collections import Counter
 
@@ -18,7 +34,6 @@ import numpy as np
 
 from src.ranking import DEFAULT_FIELD_WEIGHTS
 from src.tokenizer import tokenize_text
-
 
 DEFAULT_SUBWORD_BUCKETS = 16384
 
@@ -42,23 +57,27 @@ def _hash_ngram(ngram, num_buckets=DEFAULT_SUBWORD_BUCKETS):
 
 
 def _normalize_rows(matrix):
-    """L2-normalizes each row of a 2D float32 array in place / safely."""
+    """L2-normalizes each row of a 2D array."""
     norms = np.linalg.norm(matrix, axis=1, keepdims=True)
     norms = np.where(norms > 1e-12, norms, 1.0)
     return (matrix / norms).astype(np.float32)
 
 
 def _normalize_vec(vec):
-    """L2-normalizes a 1D float32 vector."""
+    """L2-normalizes a 1D vector."""
     norm = float(np.linalg.norm(vec))
     if norm > 1e-12:
         return (vec / norm).astype(np.float32)
     return vec.astype(np.float32)
 
 
+def _idf(doc_freq, num_docs):
+    return math.log((num_docs + 1) / (doc_freq + 1)) + 1.0
+
+
 class SemanticIndex:
     """
-    Word2Vec / FastText semantic index for fast cosine-similarity retrieval.
+    Word2Vec semantic index for fast cosine-similarity retrieval.
     """
 
     def __init__(
@@ -67,13 +86,16 @@ class SemanticIndex:
         window=5,
         min_count=1,
         negative=5,
-        epochs=15,
-        learning_rate=0.05,
+        epochs=5,
+        learning_rate=0.025,
         min_n=3,
         max_n=5,
         num_buckets=DEFAULT_SUBWORD_BUCKETS,
         field_weights=None,
         seed=42,
+        sg=1,
+        sample=1e-4,
+        workers=None,
     ):
         self.vector_size = vector_size
         self.window = window
@@ -86,6 +108,9 @@ class SemanticIndex:
         self.num_buckets = num_buckets
         self.field_weights = dict(field_weights or DEFAULT_FIELD_WEIGHTS)
         self.seed = seed
+        self.sg = sg
+        self.sample = sample
+        self.workers = workers
 
         self.word_to_idx = {}
         self.word_vectors = np.zeros((0, vector_size), dtype=np.float32)
@@ -97,199 +122,176 @@ class SemanticIndex:
         self.doc_embeddings = np.zeros((0, vector_size), dtype=np.float32)
         self.doc_id_to_row = {}
 
+    # ------------------------------------------------------------------
+    # Training
+    # ------------------------------------------------------------------
+
+    def _train_word2vec(self, sentences=None, corpus_file=None, workers=1):
+        from gensim.models import Word2Vec
+
+        model = Word2Vec(
+            sentences=sentences,
+            corpus_file=corpus_file,
+            vector_size=self.vector_size,
+            window=self.window,
+            min_count=self.min_count,
+            sg=self.sg,
+            negative=self.negative,
+            sample=self.sample,
+            epochs=self.epochs,
+            alpha=self.learning_rate,
+            seed=self.seed,
+            workers=workers,
+        )
+        return model.wv
+
+    def _set_vocabulary(self, keyed_vectors, doc_freq, num_docs):
+        """
+        Stores the trained vectors, their IDF weights and the n-gram table.
+
+        doc_freq: function word -> number of documents containing it
+        """
+        words = list(keyed_vectors.index_to_key)
+        self.word_to_idx = {word: idx for idx, word in enumerate(words)}
+        self.word_vectors = _normalize_rows(keyed_vectors.vectors)
+
+        self.idf_weights = np.array(
+            [_idf(doc_freq(word), num_docs) for word in words],
+            dtype=np.float32,
+        )
+        self.default_oov_idf = (
+            float(np.max(self.idf_weights)) if len(words) else 1.0
+        )
+
+        # Character n-gram table for out-of-vocabulary words
+        dim = self.vector_size
+        subword_accum = np.zeros((self.num_buckets, dim), dtype=np.float32)
+        subword_counts = np.zeros(self.num_buckets, dtype=np.float32)
+
+        bucket_ids, word_ids = [], []
+        for word, idx in self.word_to_idx.items():
+            for ng in _extract_ngrams(word, self.min_n, self.max_n):
+                bucket_ids.append(_hash_ngram(ng, self.num_buckets))
+                word_ids.append(idx)
+
+        bucket_ids = np.asarray(bucket_ids, dtype=np.int64)
+        word_ids = np.asarray(word_ids, dtype=np.int64)
+        subword_counts += np.bincount(bucket_ids, minlength=self.num_buckets)
+        step = 100_000
+        for start in range(0, len(bucket_ids), step):
+            np.add.at(subword_accum, bucket_ids[start:start + step],
+                      self.word_vectors[word_ids[start:start + step]])
+
+        nonzero = subword_counts > 0
+        subword_accum[nonzero] /= subword_counts[nonzero, None]
+        self.subword_vectors = _normalize_rows(subword_accum)
+
     def build(self, tokenized_documents):
         """
-        Trains Word2Vec (SGNS) + subword embeddings and encodes all documents.
-
-        tokenized_documents: iterable of dicts with keys:
-            "doc_id", "title", "content", "context" (token lists)
+        Trains Word2Vec on a (small) list of tokenized documents and encodes
+        them. Each item: {"doc_id", "title", "content", "context"} token lists.
         """
         docs = list(tokenized_documents)
         if not docs:
             return
 
-        # 1. Count term frequencies and document frequencies
-        term_counts = Counter()
         doc_freqs = Counter()
-        corpus_sequences = []
-
+        sentences = []
         for doc in docs:
-            seq = []
-            seen_in_doc = set()
+            tokens = []
             for field in ("title", "content", "context"):
-                tokens = doc.get(field, [])
-                seq.extend(tokens)
-                term_counts.update(tokens)
-                seen_in_doc.update(tokens)
-            doc_freqs.update(seen_in_doc)
-            if seq:
-                corpus_sequences.append(seq)
+                tokens.extend(doc.get(field, []))
+            if tokens:
+                sentences.append(tokens)
+            doc_freqs.update(set(tokens))
 
-        # Build vocabulary
-        vocab_words = [
-            word for word, count in term_counts.items()
-            if count >= self.min_count
-        ]
-        if not vocab_words:
+        if not sentences:
             return
 
-        self.word_to_idx = {word: idx for idx, word in enumerate(vocab_words)}
-        vocab_size = len(vocab_words)
-        num_docs = len(docs)
+        # One worker keeps small builds reproducible
+        keyed_vectors = self._train_word2vec(sentences=sentences, workers=1)
+        self._set_vocabulary(keyed_vectors, lambda w: doc_freqs[w], len(docs))
 
-        # IDF weights aligned with vocab indices
-        self.idf_weights = np.array(
-            [
-                math.log((num_docs + 1) / (doc_freqs[w] + 1)) + 1.0
-                for w in vocab_words
-            ],
+        vectors = [
+            self.encode_document(
+                doc.get("title", []), doc.get("content", []), doc.get("context", [])
+            )
+            for doc in docs
+        ]
+        self._set_documents(
+            np.array([doc["doc_id"] for doc in docs], dtype=np.int64),
+            np.vstack(vectors).astype(np.float32),
+        )
+
+    def build_from_files(self, corpus_file, lexicon, term_doc_freqs, num_docs,
+                         forward_reader, chunk_docs=4096):
+        """
+        Builds the index for a large collection without loading it in memory.
+
+        corpus_file:     text file, one document per line, tokens separated
+                         by spaces (streamed by gensim on all CPU cores)
+        lexicon:         Lexicon of the collection
+        term_doc_freqs:  array, term_id -> document frequency
+        forward_reader:  ForwardIndexReader (doc -> term IDs and field tf)
+        """
+        workers = self.workers or max(1, (os.cpu_count() or 2) - 1)
+        keyed_vectors = self._train_word2vec(corpus_file=corpus_file, workers=workers)
+
+        def doc_freq(word):
+            term_id = lexicon.get_term_id(word)
+            if term_id is None or term_id >= len(term_doc_freqs):
+                return 0
+            return int(term_doc_freqs[term_id])
+
+        self._set_vocabulary(keyed_vectors, doc_freq, num_docs)
+        del keyed_vectors
+
+        # Weighted vector of every lexicon term (in-vocabulary or n-gram)
+        num_terms = lexicon.next_id
+        term_matrix = np.zeros((num_terms, self.vector_size), dtype=np.float32)
+        for term_id in range(num_terms):
+            word = lexicon.get_term(term_id)
+            if word is None:
+                continue
+            idx = self.word_to_idx.get(word)
+            if idx is not None:
+                term_matrix[term_id] = self.idf_weights[idx] * self.word_vectors[idx]
+            else:
+                vec = self.get_word_vector(word)
+                if vec is not None:
+                    term_matrix[term_id] = self.default_oov_idf * vec
+
+        weights = np.array(
+            [self.field_weights.get(f, 0.0) for f in ("title", "content", "context")],
             dtype=np.float32,
         )
-        self.default_oov_idf = float(np.max(self.idf_weights))
 
-        # 2. Build co-occurrence SPPMI matrix & factorize via Randomized SVD
-        # (Equivalent to Word2Vec Skip-gram with Negative Sampling, Levy & Goldberg 2014)
-        rng = np.random.default_rng(self.seed)
-        dim = self.vector_size
+        doc_ids = forward_reader.doc_ids.astype(np.int64)
+        embeddings = np.zeros((len(doc_ids), self.vector_size), dtype=np.float32)
 
-        counts_arr = np.array(
-            [term_counts[w] for w in vocab_words], dtype=np.float64
-        )
-        total_tokens = float(counts_arr.sum())
+        for start in range(0, len(doc_ids), chunk_docs):
+            stop = min(start + chunk_docs, len(doc_ids))
+            for row in range(start, stop):
+                term_ids, tf = forward_reader.read_row(row)
+                if len(term_ids):
+                    w = tf.astype(np.float32) @ weights
+                    embeddings[row] = w @ term_matrix[term_ids]
 
-        # Subsampling probabilities for very frequent words on larger corpora
-        if vocab_size > 200 and total_tokens > 1000:
-            freqs = counts_arr / total_tokens
-            threshold = 1e-3
-            keep_probs = np.minimum(
-                1.0, (np.sqrt(freqs / threshold) + 1.0) * (threshold / freqs)
-            )
-        else:
-            keep_probs = np.ones(vocab_size, dtype=np.float64)
+        self._set_documents(doc_ids, _normalize_rows(embeddings))
 
-        # Vectorized sliding-window co-occurrence pair extraction
-        win = self.window
-        pair_chunks = []
-        v_stride = np.int64(vocab_size)
+    def _set_documents(self, doc_ids, embeddings):
+        self.doc_id_to_row = {int(d): row for row, d in enumerate(doc_ids)}
+        self.doc_ids = doc_ids
+        self.doc_embeddings = embeddings
 
-        for seq in corpus_sequences:
-            raw_ids = [
-                self.word_to_idx[t]
-                for t in seq
-                if t in self.word_to_idx
-            ]
-            if len(raw_ids) < 2:
-                continue
-            ids = np.array(raw_ids, dtype=np.int64)
-            if vocab_size > 200 and total_tokens > 1000:
-                keep_mask = rng.random(len(ids)) <= keep_probs[ids]
-                ids = ids[keep_mask]
-            n_ids = len(ids)
-            if n_ids < 2:
-                continue
-            for offset in range(1, min(win + 1, n_ids)):
-                left = ids[:-offset]
-                right = ids[offset:]
-                pair_chunks.append(left * v_stride + right)
-                pair_chunks.append(right * v_stride + left)
-
-        if pair_chunks:
-            all_codes = np.concatenate(pair_chunks)
-            unique_codes, pair_counts = np.unique(all_codes, return_counts=True)
-            u_c = (unique_codes // v_stride).astype(np.int64)
-            u_ctx = (unique_codes % v_stride).astype(np.int64)
-
-            total_pairs = float(pair_counts.sum())
-            row_counts = np.bincount(u_c, weights=pair_counts, minlength=vocab_size)
-            col_counts = np.bincount(u_ctx, weights=pair_counts, minlength=vocab_size)
-
-            denom = row_counts[u_c] * col_counts[u_ctx]
-            pmi = np.log((pair_counts * total_pairs) / np.maximum(denom, 1e-12) + 1e-12)
-            shift = math.log(max(1, self.negative))
-            sppmi = np.maximum(0.0, pmi - shift).astype(np.float32)
-
-            pos_mask = sppmi > 0.0
-            u_c = u_c[pos_mask]
-            u_ctx = u_ctx[pos_mask]
-            sppmi = sppmi[pos_mask]
-
-            if len(sppmi) > 0:
-                eff_dim = min(dim, vocab_size)
-                oversample = min(vocab_size, eff_dim + 20)
-                omega = rng.standard_normal((vocab_size, oversample)).astype(np.float32)
-
-                def spmv(mat):
-                    out = np.zeros((vocab_size, mat.shape[1]), dtype=np.float32)
-                    np.add.at(out, u_c, sppmi[:, None] * mat[u_ctx])
-                    return out
-
-                y = spmv(omega)
-                q, _ = np.linalg.qr(y, mode="reduced")
-                # 1 power iteration for sharper spectral separation
-                y = spmv(spmv(q))
-                q, _ = np.linalg.qr(y, mode="reduced")
-
-                b_mat = q.T @ spmv(q)
-                u_b, s_vals, _ = np.linalg.svd(b_mat, full_matrices=False)
-                w_eff = (q @ u_b[:, :eff_dim]) * np.sqrt(
-                    np.maximum(s_vals[:eff_dim], 0.0)
-                )[None, :]
-
-                if eff_dim < dim:
-                    w_in = np.zeros((vocab_size, dim), dtype=np.float32)
-                    w_in[:, :eff_dim] = w_eff
-                else:
-                    w_in = w_eff.astype(np.float32)
-            else:
-                w_in = rng.uniform(
-                    -0.5 / dim, 0.5 / dim, size=(vocab_size, dim)
-                ).astype(np.float32)
-        else:
-            w_in = rng.uniform(
-                -0.5 / dim, 0.5 / dim, size=(vocab_size, dim)
-            ).astype(np.float32)
-
-        self.word_vectors = _normalize_rows(w_in)
-
-        # 3. Build subword character n-gram table (FastText-style OOV support)
-        subword_accum = np.zeros((self.num_buckets, dim), dtype=np.float32)
-        subword_counts = np.zeros((self.num_buckets, 1), dtype=np.float32)
-
-        for word, idx in self.word_to_idx.items():
-            vec = self.word_vectors[idx]
-            for ng in _extract_ngrams(word, self.min_n, self.max_n):
-                bucket = _hash_ngram(ng, self.num_buckets)
-                subword_accum[bucket] += vec
-                subword_counts[bucket] += 1.0
-
-        nonzero = subword_counts[:, 0] > 0
-        subword_accum[nonzero] /= subword_counts[nonzero]
-        self.subword_vectors = _normalize_rows(subword_accum)
-
-        # 4. Encode all documents
-        doc_ids_list = []
-        doc_vecs_list = []
-
-        for doc in docs:
-            doc_id = doc["doc_id"]
-            vec = self.encode_document(
-                doc.get("title", []),
-                doc.get("content", []),
-                doc.get("context", []),
-            )
-            doc_ids_list.append(doc_id)
-            doc_vecs_list.append(vec)
-
-        self.doc_ids = np.array(doc_ids_list, dtype=np.int64)
-        self.doc_embeddings = np.vstack(doc_vecs_list).astype(np.float32)
-        self.doc_id_to_row = {
-            int(doc_id): row for row, doc_id in enumerate(self.doc_ids)
-        }
+    # ------------------------------------------------------------------
+    # Encoding
+    # ------------------------------------------------------------------
 
     def get_word_vector(self, word):
         """
-        Returns the unit vector for a word, falling back to character n-grams
-        if the word is out-of-vocabulary. Returns None if no n-grams match.
+        Unit vector for a word, falling back to character n-grams if the
+        word is out-of-vocabulary. Returns None if no n-gram matches.
         """
         idx = self.word_to_idx.get(word)
         if idx is not None:
@@ -300,15 +302,23 @@ class SemanticIndex:
             return None
 
         buckets = [_hash_ngram(ng, self.num_buckets) for ng in ngrams]
-        vecs = self.subword_vectors[buckets]
-        summed = np.sum(vecs, axis=0)
+        summed = np.sum(self.subword_vectors[buckets], axis=0)
         norm = float(np.linalg.norm(summed))
         if norm <= 1e-12:
             return None
         return (summed / norm).astype(np.float32)
 
+    def _token_vector(self, token):
+        idx = self.word_to_idx.get(token)
+        if idx is not None:
+            return float(self.idf_weights[idx]) * self.word_vectors[idx]
+        sub_vec = self.get_word_vector(token)
+        if sub_vec is not None:
+            return self.default_oov_idf * sub_vec
+        return None
+
     def encode_document(self, title_tokens, content_tokens, context_tokens):
-        """Encodes a document's fields into a single L2-normalized vector."""
+        """Encodes a document's fields into a single unit vector."""
         vec = np.zeros(self.vector_size, dtype=np.float32)
         fields = (
             ("title", title_tokens),
@@ -320,34 +330,20 @@ class SemanticIndex:
             f_weight = self.field_weights.get(field_name, 0.0)
             if f_weight <= 0.0 or not tokens:
                 continue
-
-            for token in tokens:
-                idx = self.word_to_idx.get(token)
-                if idx is not None:
-                    vec += (f_weight * float(self.idf_weights[idx])) * self.word_vectors[idx]
-                else:
-                    sub_vec = self.get_word_vector(token)
-                    if sub_vec is not None:
-                        vec += (f_weight * self.default_oov_idf) * sub_vec
+            for token, count in Counter(tokens).items():
+                token_vec = self._token_vector(token)
+                if token_vec is not None:
+                    vec += (f_weight * count) * token_vec
 
         return _normalize_vec(vec)
 
     def encode_query(self, query):
         """Tokenizes and encodes a query string into a unit vector."""
-        tokens = tokenize_text(query)
-        if not tokens:
-            return np.zeros(self.vector_size, dtype=np.float32)
-
         vec = np.zeros(self.vector_size, dtype=np.float32)
-        for token in tokens:
-            idx = self.word_to_idx.get(token)
-            if idx is not None:
-                vec += float(self.idf_weights[idx]) * self.word_vectors[idx]
-            else:
-                sub_vec = self.get_word_vector(token)
-                if sub_vec is not None:
-                    vec += self.default_oov_idf * sub_vec
-
+        for token in tokenize_text(query):
+            token_vec = self._token_vector(token)
+            if token_vec is not None:
+                vec += token_vec
         return _normalize_vec(vec)
 
     def similarity(self, word1, word2):
@@ -358,87 +354,114 @@ class SemanticIndex:
             return 0.0
         return float(np.dot(v1, v2))
 
+    def most_similar(self, word, topn=5):
+        """The vocabulary words closest in meaning to `word`."""
+        vec = self.get_word_vector(word.lower())
+        if vec is None or not len(self.word_vectors):
+            return []
+        sims = self.word_vectors @ vec
+        order = np.argsort(-sims)
+        words = list(self.word_to_idx)
+        result = []
+        for idx in order[:topn + 1]:
+            if words[idx] != word.lower():
+                result.append((words[idx], float(sims[idx])))
+        return result[:topn]
+
+    # ------------------------------------------------------------------
+    # Retrieval
+    # ------------------------------------------------------------------
+
+    def _snapshot(self):
+        # Read ids before embeddings: add_document() replaces ids first, so
+        # the embeddings seen here always have at least as many rows.
+        doc_ids = self.doc_ids
+        embeddings = self.doc_embeddings
+        n = min(len(doc_ids), len(embeddings))
+        return doc_ids[:n], embeddings[:n]
+
     def score_documents(self, query, doc_ids=None):
         """
-        Computes semantic cosine similarity for `query` against all documents
-        (or a subset `doc_ids`), returning {doc_id: score}.
+        Cosine similarity for `query` against all documents (or the subset
+        `doc_ids`), returned as {doc_id: score}.
         """
         q_vec = self.encode_query(query)
-        if float(np.linalg.norm(q_vec)) <= 1e-12 or len(self.doc_ids) == 0:
+        all_ids, embeddings = self._snapshot()
+        if float(np.linalg.norm(q_vec)) <= 1e-12 or len(all_ids) == 0:
             return {}
 
         if doc_ids is None:
-            scores = self.doc_embeddings @ q_vec
-            return {
-                int(did): float(s)
-                for did, s in zip(self.doc_ids, scores)
-            }
+            scores = embeddings @ q_vec
+            return {int(d): float(s) for d, s in zip(all_ids, scores)}
 
-        rows = [
-            self.doc_id_to_row[did]
-            for did in doc_ids
-            if did in self.doc_id_to_row
-        ]
+        id_to_row = self.doc_id_to_row
+        rows = [id_to_row[d] for d in doc_ids if d in id_to_row and id_to_row[d] < len(all_ids)]
         if not rows:
             return {}
 
-        sub_scores = self.doc_embeddings[rows] @ q_vec
-        return {
-            int(self.doc_ids[row]): float(s)
-            for row, s in zip(rows, sub_scores)
-        }
+        sub_scores = embeddings[rows] @ q_vec
+        return {int(all_ids[row]): float(s) for row, s in zip(rows, sub_scores)}
 
     def search(self, query, top_k=10, min_score=0.0):
         """
-        Finds the top_k most semantically similar documents for `query`.
+        The top_k documents most similar in meaning to `query`.
 
         Returns [(doc_id, score), ...] sorted by descending score, then doc_id.
         """
         q_vec = self.encode_query(query)
-        if float(np.linalg.norm(q_vec)) <= 1e-12 or len(self.doc_ids) == 0:
+        all_ids, embeddings = self._snapshot()
+        if float(np.linalg.norm(q_vec)) <= 1e-12 or len(all_ids) == 0:
             return []
 
-        scores = self.doc_embeddings @ q_vec
+        scores = embeddings @ q_vec
         n_docs = len(scores)
 
         if top_k is not None and 0 < top_k < n_docs:
-            # O(N) partition to find top_k candidates, then sort only those
             top_idx = np.argpartition(-scores, top_k)[:top_k]
-            candidates = [
-                (int(self.doc_ids[i]), float(scores[i]))
-                for i in top_idx
-                if scores[i] > min_score
-            ]
         else:
-            valid = np.where(scores > min_score)[0]
-            candidates = [
-                (int(self.doc_ids[i]), float(scores[i]))
-                for i in valid
-            ]
+            top_idx = np.arange(n_docs)
 
+        candidates = [
+            (int(all_ids[i]), float(scores[i]))
+            for i in top_idx
+            if scores[i] > min_score
+        ]
         candidates.sort(key=lambda item: (-item[1], item[0]))
         if top_k is not None:
             candidates = candidates[:top_k]
         return candidates
 
     def add_document(self, doc_id, title_tokens, content_tokens, context_tokens):
-        """Incrementally encodes and appends a new document."""
+        """
+        Encodes and appends a new document. Builds new arrays instead of
+        changing the old ones, so concurrent searches are not disturbed.
+        """
         vec = self.encode_document(title_tokens, content_tokens, context_tokens)
+        doc_id = int(doc_id)
+
         if doc_id in self.doc_id_to_row:
-            row = self.doc_id_to_row[doc_id]
-            self.doc_embeddings[row] = vec
+            embeddings = self.doc_embeddings.copy()
+            embeddings[self.doc_id_to_row[doc_id]] = vec
+            self.doc_embeddings = embeddings
             return
 
         row = len(self.doc_ids)
-        self.doc_ids = np.append(self.doc_ids, np.int64(doc_id))
-        if len(self.doc_embeddings) == 0:
-            self.doc_embeddings = vec[None, :]
-        else:
-            self.doc_embeddings = np.vstack([self.doc_embeddings, vec[None, :]])
-        self.doc_id_to_row[int(doc_id)] = row
+        id_to_row = dict(self.doc_id_to_row)
+        id_to_row[doc_id] = row
+        new_ids = np.append(self.doc_ids, np.int64(doc_id))
+        new_embeddings = np.vstack([self.doc_embeddings.reshape(-1, self.vector_size),
+                                    vec[None, :]])
+
+        self.doc_id_to_row = id_to_row
+        self.doc_ids = new_ids
+        self.doc_embeddings = new_embeddings
+
+    # ------------------------------------------------------------------
+    # Files
+    # ------------------------------------------------------------------
 
     def save(self, filepath):
-        """Saves the semantic index to a compressed/uncompressed .npz file."""
+        """Saves the semantic index to an .npz file."""
         vocab_list = [None] * len(self.word_to_idx)
         for word, idx in self.word_to_idx.items():
             vocab_list[idx] = word
@@ -455,6 +478,8 @@ class SemanticIndex:
             "num_buckets": self.num_buckets,
             "field_weights": self.field_weights,
             "seed": self.seed,
+            "sg": self.sg,
+            "sample": self.sample,
             "default_oov_idf": self.default_oov_idf,
         }
 
@@ -494,15 +519,13 @@ class SemanticIndex:
                 num_buckets=config["num_buckets"],
                 field_weights=config["field_weights"],
                 seed=config["seed"],
+                sg=config.get("sg", 1),
+                sample=config.get("sample", 1e-4),
             )
             instance.default_oov_idf = config["default_oov_idf"]
             instance.word_to_idx = {w: i for i, w in enumerate(vocab_list)}
             instance.word_vectors = data["word_vectors"]
             instance.subword_vectors = data["subword_vectors"]
             instance.idf_weights = data["idf_weights"]
-            instance.doc_ids = data["doc_ids"]
-            instance.doc_embeddings = data["doc_embeddings"]
-            instance.doc_id_to_row = {
-                int(did): row for row, did in enumerate(instance.doc_ids)
-            }
+            instance._set_documents(data["doc_ids"], data["doc_embeddings"])
             return instance
