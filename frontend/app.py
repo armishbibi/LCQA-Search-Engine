@@ -1,7 +1,6 @@
 
 import streamlit as st
 import json
-import re
 
 from src.document_adder import DocumentAdder
 from src.preprocessing import transform_record
@@ -9,6 +8,7 @@ from src.engine import SearchEngine
 from src.search import MATCH_ALL, MATCH_ANY
 from src.autocomplete import Autocomplete
 
+from frontend.autocomplete_input import autocomplete_search_input
 from frontend.document_store import DocumentStore
 from frontend.results import render_results
 
@@ -89,69 +89,55 @@ if "lcqa_search_output" not in st.session_state:
 if "lcqa_query" not in st.session_state:
     st.session_state["lcqa_query"] = ""
 
+if "lcqa_last_submit_seq" not in st.session_state:
+    st.session_state["lcqa_last_submit_seq"] = 0
+
+if "lcqa_pending_search" not in st.session_state:
+    st.session_state["lcqa_pending_search"] = False
+
 
 # --------------------------------------------------
-# AUTOCOMPLETE CALLBACK
+# SEARCH INPUT AND LIVE AUTOCOMPLETE (ISOLATED FRAGMENT)
 # --------------------------------------------------
 
-def apply_suggestion(suggestion):
+@st.fragment
+def render_search_input_fragment():
+    component_state = st.session_state.get("lcqa_query_component", {})
+    input_state = component_state.get("input_state")
 
-    current_query = st.session_state.get("lcqa_query", "")
+    if isinstance(input_state, dict):
+        active_query = str(
+            input_state.get("query", st.session_state["lcqa_query"])
+        )
+    else:
+        active_query = st.session_state["lcqa_query"]
 
-    # Replace only the last partially typed word.
-    updated_query = re.sub(
-        r"[a-zA-Z]+$",
-        suggestion,
-        current_query
+    suggestions = (
+        autocomplete.suggest_last_word(active_query, limit=5)
+        if active_query.strip()
+        else []
     )
 
-    st.session_state["lcqa_query"] = updated_query
+    query, submit_seq = autocomplete_search_input(
+        "Enter your question or keywords",
+        suggestions=suggestions,
+        placeholder="Example: zakat on gold",
+        default=st.session_state["lcqa_query"],
+        cache_version=len(engine.lexicon.term_to_id),
+        key="lcqa_query_component",
+    )
 
+    st.session_state["lcqa_query"] = query
 
-# --------------------------------------------------
-# SEARCH INPUT
-# --------------------------------------------------
+    if submit_seq > st.session_state["lcqa_last_submit_seq"]:
+        st.session_state["lcqa_last_submit_seq"] = submit_seq
+        st.session_state["lcqa_pending_search"] = True
+        st.rerun()
+
 
 st.subheader("Search")
 
-query = st.text_input(
-    "Enter your question or keywords",
-    placeholder="Example: zakat on gold",
-    key="lcqa_query"
-)
-
-
-# --------------------------------------------------
-# LIVE AUTOCOMPLETE SUGGESTIONS
-# --------------------------------------------------
-
-suggestions = []
-
-if query.strip():
-
-    suggestions = autocomplete.suggest_last_word(
-        query,
-        limit=5
-    )
-
-
-if suggestions:
-
-    st.caption("💡 Suggested searches")
-
-    suggestion_columns = st.columns(len(suggestions))
-
-    for index, suggestion in enumerate(suggestions):
-
-        with suggestion_columns[index]:
-
-            st.button(
-                suggestion,
-                key=f"autocomplete_suggestion_{index}_{suggestion}",
-                use_container_width=True,
-                on_click=apply_suggestion,
-                args=(suggestion,)
-            )
+render_search_input_fragment()
 
 
 # --------------------------------------------------
@@ -188,7 +174,9 @@ search_button = st.button(
 # PERFORM SEARCH AND PRESERVE RESULTS
 # --------------------------------------------------
 
-if search_button:
+submitted_via_enter = st.session_state.pop("lcqa_pending_search", False)
+
+if search_button or submitted_via_enter:
 
     current_query = st.session_state["lcqa_query"]
 
