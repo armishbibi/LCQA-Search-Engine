@@ -40,9 +40,10 @@ def test_save_barrels_to_separate_files(tmp_path):
 
     barrels.save(str(tmp_path))
 
-    assert (tmp_path / "barrel_0.json").exists()
-    assert (tmp_path / "barrel_1.json").exists()
-    assert (tmp_path / "barrel_2.json").exists()
+    assert (tmp_path / "barrel_0.bin").exists()
+    assert (tmp_path / "barrel_1.bin").exists()
+    assert (tmp_path / "barrel_2.bin").exists()
+    assert (tmp_path / "term_directory.npy").exists()
 
 
 def test_load_only_required_barrel(tmp_path):

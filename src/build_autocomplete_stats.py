@@ -1,46 +1,38 @@
+"""
+Writes indexes/autocomplete_stats.json (term ID -> document frequency).
+
+build_index.py already writes this file; run this only to regenerate it:
+
+    python -m src.build_autocomplete_stats
+"""
 
 import json
 import os
-import glob
-import re
+
+import numpy as np
+
+from src.barrels import DIRECTORY_FILE
 
 BARREL_DIR = "indexes/barrels"
 OUTPUT_FILE = "indexes/autocomplete_stats.json"
 
 
 def build_stats():
-    # Match only numbered barrel files, not barrel_ranges.json.
-    files = glob.glob(os.path.join(BARREL_DIR, "barrel_*.json"))
-    files = [
-        path for path in files
-        if re.fullmatch(r"barrel_\d+\.json", os.path.basename(path))
-    ]
+    directory_path = os.path.join(BARREL_DIR, DIRECTORY_FILE)
 
-    if not files:
-        raise FileNotFoundError("No numbered barrel files found.")
+    if not os.path.exists(directory_path):
+        raise FileNotFoundError(
+            f"{directory_path} not found. Build the index first: "
+            "python -m src.build_index"
+        )
 
-    stats = {}
+    directory = np.load(directory_path)
 
-    for file_path in files:
-        with open(file_path, "r", encoding="utf-8") as file:
-            barrel = json.load(file)
-
-        if not isinstance(barrel, dict):
-            raise ValueError(f"Invalid barrel structure: {file_path}")
-
-        for term_id, postings in barrel.items():
-
-            if not isinstance(postings, dict):
-                raise ValueError(
-                    f"Invalid postings for term {term_id} in {file_path}"
-                )
-
-            if term_id in stats:
-                raise ValueError(
-                    f"Duplicate term ID {term_id} found in {file_path}"
-                )
-
-            stats[term_id] = len(postings)
+    stats = {
+        str(term_id): int(df)
+        for term_id, df in enumerate(directory["df"].tolist())
+        if df
+    }
 
     os.makedirs(os.path.dirname(OUTPUT_FILE), exist_ok=True)
 
@@ -48,7 +40,6 @@ def build_stats():
         json.dump(stats, file)
 
     print("Autocomplete statistics generated successfully.")
-    print("Numbered barrel files processed:", len(files))
     print("Unique terms processed:", len(stats))
     print("Output:", OUTPUT_FILE)
 

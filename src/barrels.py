@@ -1,21 +1,54 @@
+"""
+Barrels: the inverted index split into many small binary files.
+
+Why binary and not JSON
+-----------------------
+With 66K documents (~100M word positions) a common word such as "the" has
+postings in almost every document. As JSON its barrel is tens of MB and takes
+seconds to parse into Python dicts, using hundreds of MB of RAM. Here every
+barrel is a flat binary file that is memory-mapped (np.memmap): a query reads
+only the bytes of the terms it needs, straight into NumPy arrays, in a few
+milliseconds, and the operating system (not Python) holds the pages.
+
+Files written into the barrel directory
+---------------------------------------
+    barrel_<id>.bin       one segment per term, terms in increasing ID order
+    term_directory.npy    for every term ID: barrel, byte offset, df, positions
+    barrel_ranges.json    first term ID of each barrel (+ settings)
+
+Segment layout for one term (little-endian, start aligned to 8 bytes):
+    doc_ids    uint32[df]        sorted increasing
+    positions  uint32[npos]      per document: title, then content, then context
+    tf         uint16[df, 3]     occurrences in title / content / context
+
+The start of each document's positions is the running sum of tf, so it is
+not stored.
+"""
 
 import json
 import os
 from bisect import bisect_right
 
+import numpy as np
 
-# File that records where each barrel's term ID range starts
+from src.postings import FIELDS, MAX_TF, TermPostings  # noqa: F401 (re-exported)
+
+
 RANGES_FILE = "barrel_ranges.json"
+DIRECTORY_FILE = "term_directory.npy"
+
+DIRECTORY_DTYPE = np.dtype([
+    ("barrel", "<i4"),     # -1 when the term has no postings
+    ("offset", "<i8"),     # byte offset of the segment inside the barrel file
+    ("df", "<u4"),         # number of documents
+    ("npos", "<u8"),       # number of positions
+])
 
 
 def count_positions(postings):
     """
-    Counts how many positions a term's postings hold.
-
-    postings: doc_id -> field_name -> list of positions
-
-    This is used as the "size" of a term: the more positions,
-    the bigger the term's entry in the barrel file.
+    Number of positions in a term's postings (doc_id -> field -> positions).
+    Used as the "size" of a term when filling barrels.
     """
 
     total = 0
@@ -27,22 +60,125 @@ def count_positions(postings):
     return total
 
 
+def _barrel_path(directory, barrel_id):
+    return os.path.join(directory, f"barrel_{barrel_id}.bin")
+
+
+class BarrelWriter:
+    """
+    Writes barrels one term at a time, in increasing term ID order, so the
+    full inverted index never has to be held in memory.
+
+    A barrel is closed when it reaches terms_per_barrel terms or
+    max_positions_per_barrel positions, whichever comes first. A single
+    term bigger than the positions limit gets a barrel of its own.
+    """
+
+    def __init__(self, directory, terms_per_barrel=1000,
+                 max_positions_per_barrel=150000):
+        os.makedirs(directory, exist_ok=True)
+
+        # Remove barrels from an older build (JSON or binary)
+        for name in os.listdir(directory):
+            if name.startswith("barrel_") and name.endswith((".json", ".bin")):
+                os.remove(os.path.join(directory, name))
+
+        self.directory = directory
+        self.terms_per_barrel = terms_per_barrel
+        self.max_positions_per_barrel = max_positions_per_barrel
+
+        self.barrel_starts = []
+        self.entries = {}          # term_id -> (barrel, offset, df, npos)
+        self.max_term_id = -1
+
+        self._file = None
+        self._offset = 0
+        self._terms_in_barrel = 0
+        self._positions_in_barrel = 0
+        self.barrel_sizes = []     # positions held by each barrel
+
+    def start_barrel(self, term_id):
+        """Closes the current barrel; the next term starts a new one."""
+        if self._file is not None:
+            self._file.close()
+        barrel_id = len(self.barrel_starts)
+        self.barrel_starts.append(term_id)
+        self.barrel_sizes.append(0)
+        self._file = open(_barrel_path(self.directory, barrel_id), "wb")
+        self._offset = 0
+        self._terms_in_barrel = 0
+        self._positions_in_barrel = 0
+
+    def add_term(self, term_id, doc_ids, tf, positions, auto_split=True):
+        """
+        Appends one term. auto_split=False keeps it in the current barrel
+        (used when the caller has already decided the barrel boundaries).
+        """
+        if term_id <= self.max_term_id:
+            raise ValueError("Terms must be written in increasing ID order")
+        self.max_term_id = term_id
+
+        doc_ids = np.ascontiguousarray(doc_ids, dtype="<u4")
+        tf = np.ascontiguousarray(tf, dtype="<u2").reshape(-1, 3)
+        positions = np.ascontiguousarray(positions, dtype="<u4")
+        df = len(doc_ids)
+        npos = len(positions)
+
+        if df == 0:
+            return
+
+        barrel_is_full = self._file is None or (auto_split and (
+            self._terms_in_barrel >= self.terms_per_barrel
+            or (
+                self.max_positions_per_barrel is not None
+                and self._terms_in_barrel > 0
+                and self._positions_in_barrel + npos > self.max_positions_per_barrel
+            )
+        ))
+        if barrel_is_full:
+            self.start_barrel(term_id)
+
+        barrel_id = len(self.barrel_starts) - 1
+        self.entries[term_id] = (barrel_id, self._offset, df, npos)
+
+        data = doc_ids.tobytes() + positions.tobytes() + tf.tobytes()
+        padding = (-len(data)) % 8
+        self._file.write(data)
+        if padding:
+            self._file.write(b"\0" * padding)
+
+        self._offset += len(data) + padding
+        self._terms_in_barrel += 1
+        self._positions_in_barrel += npos
+        self.barrel_sizes[-1] += npos
+
+    def close(self):
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+        directory = np.zeros(self.max_term_id + 1, dtype=DIRECTORY_DTYPE)
+        directory["barrel"] = -1
+        for term_id, (barrel, offset, df, npos) in self.entries.items():
+            directory[term_id] = (barrel, offset, df, npos)
+        np.save(os.path.join(self.directory, DIRECTORY_FILE), directory)
+
+        ranges = {
+            "barrel_starts": self.barrel_starts,
+            "terms_per_barrel": self.terms_per_barrel,
+            "max_positions_per_barrel": self.max_positions_per_barrel,
+        }
+        with open(os.path.join(self.directory, RANGES_FILE), "w", encoding="utf-8") as file:
+            json.dump(ranges, file)
+
+
 class BarrelIndex:
 
     def __init__(self, terms_per_barrel=1000, max_positions_per_barrel=150000):
         """
-        A barrel holds a range of term IDs. A barrel is closed and a new one
-        started when it reaches either limit, whichever comes first:
-
         terms_per_barrel:         maximum number of terms in one barrel
         max_positions_per_barrel: maximum number of positions in one barrel
-                                  ( helps keep barrel files reasonably sized). None means no limit.
-
-        Term IDs are given in first-seen order, so very common words
-        ("the", "of", "and") have small IDs. With a fixed number of terms per
-        barrel they would all fall into barrel 0, making it huge. The
-        positions limit closes a barrel early when it fills up, so every
-        barrel ends up roughly the same size.
+                                  (None means no limit)
         """
 
         if terms_per_barrel <= 0:
@@ -54,41 +190,51 @@ class BarrelIndex:
         self.terms_per_barrel = terms_per_barrel
         self.max_positions_per_barrel = max_positions_per_barrel
 
-        # All barrels currently held in memory
+        # Barrels built in memory by build(): barrel_id -> term_id -> postings
         self.barrels = {}
 
-        # Barrels loaded from disk
+        # Barrels opened from disk: barrel_id -> np.memmap of the file
         self.loaded_barrels = {}
 
-        # First term ID of every barrel, in increasing order.
-        # barrel_starts[i] is the smallest term ID stored in barrel i.
+        # First term ID of every barrel, in increasing order
         self.barrel_starts = []
+
+        # Term directory read from disk (structured array indexed by term ID)
+        self.directory = None
+
+    # ------------------------------------------------------------------
+    # Locating terms
+    # ------------------------------------------------------------------
 
     def get_barrel_id(self, term_id):
         """
-        Calculates which barrel contains a term.
-
-        Barrels hold consecutive ranges of term IDs, so binary search over
-        the range starts finds the barrel in O(log number_of_barrels).
+        Which barrel holds a term: binary search over the range starts,
+        O(log number_of_barrels).
         """
 
-        # No ranges known (old index without a ranges file):
-        # fall back to fixed-size ranges
         if not self.barrel_starts:
             return term_id // self.terms_per_barrel
 
-        # Index of the last range start that is <= term_id
         barrel_id = bisect_right(self.barrel_starts, term_id) - 1
 
         return max(barrel_id, 0)
 
+    def document_frequency(self, term_id):
+        """Documents containing the term in the saved barrels (0 if none)."""
+        if self.directory is None or not 0 <= term_id < len(self.directory):
+            return 0
+        return int(self.directory[term_id]["df"])
+
+    # ------------------------------------------------------------------
+    # Building (small, in-memory inverted indexes)
+    # ------------------------------------------------------------------
+
     def build(self, inverted_index):
         """
-        Divides the Inverted Index into smaller barrels.
-
-        Terms are visited in increasing term ID order and added to the
-        current barrel until it is full. A single term that is bigger than
-        the positions limit gets a barrel of its own.
+        Divides an in-memory InvertedIndex into barrels. Terms are visited in
+        increasing term ID order; a barrel is closed when it reaches either
+        limit. build_index.py streams large collections through BarrelWriter
+        instead, so this is used for small indexes.
         """
 
         self.barrels = {}
@@ -106,7 +252,6 @@ class BarrelIndex:
             postings = all_postings[term_id]
             term_size = count_positions(postings)
 
-            # Decide whether the current barrel can take this term
             barrel_is_full = (
                 barrel_id == -1
                 or terms_in_barrel >= self.terms_per_barrel
@@ -116,7 +261,6 @@ class BarrelIndex:
                 )
             )
 
-            # Start a new barrel beginning at this term
             if barrel_is_full:
                 barrel_id += 1
                 self.barrels[barrel_id] = {}
@@ -130,38 +274,32 @@ class BarrelIndex:
 
     def save(self, directory="indexes/barrels"):
         """
-        Saves every barrel as a separate JSON file, plus the barrel ranges.
+        Saves the barrels built by build() as binary files, keeping the same
+        barrel boundaries.
         """
 
-        os.makedirs(directory, exist_ok=True)
+        writer = BarrelWriter(directory, self.terms_per_barrel,
+                              self.max_positions_per_barrel)
 
-        for barrel_id, barrel_data in self.barrels.items():
+        for barrel_id in sorted(self.barrels):
+            writer.start_barrel(self.barrel_starts[barrel_id])
+            for term_id in sorted(self.barrels[barrel_id]):
+                arrays = TermPostings.from_dict(self.barrels[barrel_id][term_id])
+                writer.add_term(term_id, arrays.doc_ids, arrays.tf,
+                                arrays.positions, auto_split=False)
 
-            filepath = os.path.join(
-                directory,
-                f"barrel_{barrel_id}.json"
-            )
+        writer.close()
 
-            with open(filepath, "w", encoding="utf-8") as file:
-                json.dump(barrel_data, file, ensure_ascii=False)
-
-        # Save where each barrel's range starts, so a new program session
-        # can find the right barrel for any term
-        ranges = {
-            "barrel_starts": self.barrel_starts,
-            "terms_per_barrel": self.terms_per_barrel,
-            "max_positions_per_barrel": self.max_positions_per_barrel
-        }
-
-        with open(os.path.join(directory, RANGES_FILE), "w", encoding="utf-8") as file:
-            json.dump(ranges, file)
+    # ------------------------------------------------------------------
+    # Reading from disk
+    # ------------------------------------------------------------------
 
     def load_ranges(self, directory="indexes/barrels"):
         """
-        Loads the barrel ranges and settings saved by save().
+        Loads the barrel ranges and the term directory saved on disk.
         """
 
-        if self.barrel_starts:
+        if self.barrel_starts and self.directory is not None:
             return True
 
         filepath = os.path.join(directory, RANGES_FILE)
@@ -172,182 +310,83 @@ class BarrelIndex:
         with open(filepath, "r", encoding="utf-8") as file:
             ranges = json.load(file)
 
-        self.barrel_starts = ranges["barrel_starts"]
+        if not self.barrel_starts:
+            self.barrel_starts = ranges["barrel_starts"]
+            self.terms_per_barrel = ranges.get("terms_per_barrel", self.terms_per_barrel)
+            self.max_positions_per_barrel = ranges.get(
+                "max_positions_per_barrel", self.max_positions_per_barrel
+            )
 
-        self.terms_per_barrel = ranges.get(
-            "terms_per_barrel",
-            self.terms_per_barrel
-        )
-
-        self.max_positions_per_barrel = ranges.get(
-            "max_positions_per_barrel",
-            self.max_positions_per_barrel
-        )
+        directory_path = os.path.join(directory, DIRECTORY_FILE)
+        if os.path.exists(directory_path):
+            self.directory = np.load(directory_path)
 
         return True
 
     def load_barrel(self, barrel_id, directory="indexes/barrels"):
         """
-        Loads one barrel from disk.
+        Opens one barrel file (memory-mapped; nothing is read until used).
         """
 
         if barrel_id in self.loaded_barrels:
             return self.loaded_barrels[barrel_id]
 
-        filepath = os.path.join(
-            directory,
-            f"barrel_{barrel_id}.json"
-        )
+        path = _barrel_path(directory, barrel_id)
 
-        with open(filepath, "r", encoding="utf-8") as file:
-            data = json.load(file)
+        if not os.path.exists(path):
+            raise FileNotFoundError(path)
 
-        # JSON converts dictionary keys into strings.
-        # Convert term IDs and document IDs back to integers.
-        restored_data = {
-            int(term_id): {
-                int(doc_id): fields
-                for doc_id, fields in documents.items()
-            }
-            for term_id, documents in data.items()
-        }
-
-        self.loaded_barrels[barrel_id] = restored_data
-
-        return restored_data
-
-    def add_term_postings(self, term_id, doc_id, fields, directory="indexes/barrels"):
-        """
-        Adds one document's postings for a term to its existing barrel.
-        """
-
-        os.makedirs(directory, exist_ok=True)
-
-        # Find the barrel assigned to this term
-        self.load_ranges(directory)
-        barrel_id = self.get_barrel_id(term_id)
-
-        # Get the existing barrel, either from memory or disk
-        if barrel_id in self.barrels:
-            barrel = self.barrels[barrel_id]
-
-        elif barrel_id in self.loaded_barrels:
-            barrel = self.loaded_barrels[barrel_id]
-
+        if os.path.getsize(path) == 0:
+            data = np.zeros(0, dtype=np.uint8)
         else:
-            barrel = self.load_barrel(barrel_id, directory)
+            data = np.memmap(path, dtype=np.uint8, mode="r")
 
-        # Add this document's postings
-        barrel.setdefault(term_id, {})
+        self.loaded_barrels[barrel_id] = data
 
-        if doc_id in barrel[term_id]:
-            raise ValueError(
-                f"Document {doc_id} already exists for term {term_id}"
-            )
+        return data
 
-        barrel[term_id][doc_id] = fields.copy()
-
-        # Persist only the affected barrel
-        filepath = os.path.join(directory, f"barrel_{barrel_id}.json")
-
-        with open(filepath, "w", encoding="utf-8") as file:
-            json.dump(barrel, file, ensure_ascii=False)
-
-        # Keep the cached data synchronized
-        self.loaded_barrels[barrel_id] = barrel
-
-        return barrel_id
-
-    def add_new_term(self, term_id, doc_id, fields, directory="indexes/barrels"):
+    def get_term_postings(self, term_id, directory="indexes/barrels"):
         """
-        Adds a completely new term to the last barrel.
-        Creates another barrel if the current one is full.
+        A term's postings as TermPostings arrays, or None if it has none.
+        Only the term's own barrel is opened.
         """
 
-        os.makedirs(directory, exist_ok=True)
+        # Barrels built in memory (not yet saved)
+        if self.barrels:
+            barrel = self.barrels.get(self.get_barrel_id(term_id), {})
+            postings = barrel.get(term_id)
+            return TermPostings.from_dict(postings) if postings else None
+
         self.load_ranges(directory)
 
-        # New term IDs must be greater than every existing term ID.
-        if self.barrel_starts and term_id <= max(self.barrel_starts):
-            raise ValueError("New term ID must be greater than existing term IDs")
+        if self.directory is None or not 0 <= term_id < len(self.directory):
+            return None
 
-        # Find the last barrel.
-        if not self.barrel_starts:
-            barrel_id = 0
-            self.barrel_starts.append(term_id)
-            self.barrels[barrel_id] = {}
-        else:
-            barrel_id = len(self.barrel_starts) - 1
+        barrel_id, offset, df, npos = self.directory[term_id].tolist()
 
-            if barrel_id in self.barrels:
-                barrel = self.barrels[barrel_id]
-            elif barrel_id in self.loaded_barrels:
-                barrel = self.loaded_barrels[barrel_id]
-            else:
-                barrel = self.load_barrel(barrel_id, directory)
+        if barrel_id < 0 or df == 0:
+            return None
 
-            positions_used = sum(
-                count_positions({tid: postings})
-                for tid, postings in barrel.items()
-            )
+        data = self.load_barrel(barrel_id, directory)
 
-            new_positions = sum(len(pos) for pos in fields.values())
+        start = offset
+        doc_ids = data[start:start + 4 * df].view("<u4")
+        start += 4 * df
+        positions = data[start:start + 4 * npos].view("<u4")
+        start += 4 * npos
+        tf = data[start:start + 6 * df].view("<u2").reshape(df, 3)
 
-            barrel_is_full = (
-                len(barrel) >= self.terms_per_barrel
-                or (
-                    self.max_positions_per_barrel is not None
-                    and positions_used + new_positions > self.max_positions_per_barrel
-                )
-            )
+        return TermPostings(doc_ids=doc_ids, tf=tf, positions=positions)
 
-            if barrel_is_full:
-                barrel_id += 1
-                self.barrel_starts.append(term_id)
-                barrel = {}
-            else:
-                barrel[term_id] = {doc_id: fields.copy()}
-
-            self.barrels[barrel_id] = barrel
-
-        if term_id not in self.barrels[barrel_id]:
-            self.barrels[barrel_id][term_id] = {doc_id: fields.copy()}
-
-        # Save the updated barrel.
-        filepath = os.path.join(directory, f"barrel_{barrel_id}.json")
-
-        with open(filepath, "w", encoding="utf-8") as file:
-            json.dump(self.barrels[barrel_id], file, ensure_ascii=False)
-
-        # Update range metadata.
-        ranges = {
-            "barrel_starts": self.barrel_starts,
-            "terms_per_barrel": self.terms_per_barrel,
-            "max_positions_per_barrel": self.max_positions_per_barrel
-        }
-
-        with open(os.path.join(directory, RANGES_FILE), "w", encoding="utf-8") as file:
-            json.dump(ranges, file)
-
-        self.loaded_barrels[barrel_id] = self.barrels[barrel_id]
-
-        return barrel_id
     def search(self, term_id, directory="indexes/barrels"):
         """
-        Finds a term by loading only its required barrel.
+        A term's postings as doc_id -> field_name -> positions.
         """
 
-        # A fresh object needs the saved ranges to find the right barrel
-        if not self.barrels:
-            self.load_ranges(directory)
+        postings = self.get_term_postings(term_id, directory)
 
-        barrel_id = self.get_barrel_id(term_id)
+        return postings.to_dict() if postings is not None else {}
 
-        # Check barrels already built in memory
-        if barrel_id in self.barrels:
-            return self.barrels[barrel_id].get(term_id, {})
-
-        # Otherwise, load the required barrel from disk
-        barrel = self.load_barrel(barrel_id, directory)
-
-        return barrel.get(term_id, {})
+    def close(self):
+        """Releases memory-mapped barrel files."""
+        self.loaded_barrels.clear()

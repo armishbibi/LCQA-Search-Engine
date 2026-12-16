@@ -1,10 +1,16 @@
 """
 Search from the saved index files.
 
-SearchEngine loads the Lexicon and the barrel ranges once. Each query then
-loads only the barrels that hold its terms:
+SearchEngine loads the Lexicon, the barrel directory, the ranking statistics
+and the semantic index once. Each query then reads only the postings of its
+own terms from the memory-mapped barrels:
 
-    query -> QueryProcessor -> Searcher (reads the needed barrels) -> Ranker
+    query -> QueryProcessor -> Searcher (term postings) -> Ranker
+
+Documents added while the engine runs (add_document) go into a small
+in-memory delta index and are logged to indexes/delta_documents.jsonl, so
+they survive a restart. Each search works on an immutable snapshot of the
+engine state, so adding a document never blocks or disturbs a search.
 
 Usage, from the repo root, after "python -m src.build_index":
 
@@ -17,17 +23,35 @@ import argparse
 import json
 import os
 import re
+import threading
 import time
+from dataclasses import dataclass
+
+import numpy as np
 
 from src.barrels import BarrelIndex
+from src.build_index import DELTA_FILE, answer_length
+from src.forward_index import document_term_fields
 from src.lexicon import Lexicon
 from src.query_processor import QueryProcessor
-from src.ranking import Ranker, combine_hybrid_scores
-from src.search import MATCH_ALL, MATCH_ANY, Searcher
+from src.ranking import DocStats, Ranker, combine_hybrid_scores
+from src.search import EMPTY_DELTA, MATCH_ALL, MATCH_ANY, DeltaIndex, Searcher
 from src.semantic import SemanticIndex
+from src.tokenizer import tokenize_document
 
 MATCH_SEMANTIC = "semantic"
 MATCH_HYBRID = "hybrid"
+
+MODES = (MATCH_ALL, MATCH_ANY, MATCH_SEMANTIC, MATCH_HYBRID)
+
+
+@dataclass(frozen=True)
+class _State:
+    """Everything a search reads that a document addition changes."""
+    delta: DeltaIndex
+    doc_stats: DocStats
+    ranker: Ranker
+    total_docs: int
 
 
 class SearchEngine:
@@ -35,7 +59,7 @@ class SearchEngine:
     def __init__(self, index_dir="indexes", max_cached_barrels=16):
         """
         index_dir: folder written by build_index.py
-        max_cached_barrels: barrels kept in memory between queries, to bound RAM
+        max_cached_barrels: barrel files kept open between queries
         """
 
         info_path = os.path.join(index_dir, "index_info.json")
@@ -49,15 +73,18 @@ class SearchEngine:
         with open(info_path, "r", encoding="utf-8") as file:
             self.info = json.load(file)
 
+        self.index_dir = index_dir
         self.lexicon = Lexicon.load(os.path.join(index_dir, "lexicon.json"))
 
-        # Fresh BarrelIndex: nothing is in memory, barrels are read from disk
+        # Fresh BarrelIndex: barrels are memory-mapped from disk when needed
         self.barrel_index = BarrelIndex()
         self.barrel_dir = os.path.join(index_dir, "barrels")
 
         self.query_processor = QueryProcessor(self.lexicon)
         self.searcher = Searcher(self.barrel_index, self.barrel_dir, max_cached_barrels)
-        self.ranker = Ranker(self.info["total_docs"])
+
+        stats_path = os.path.join(index_dir, "doc_stats.npy")
+        doc_stats = DocStats.load(stats_path) if os.path.exists(stats_path) else None
 
         semantic_path = os.path.join(index_dir, "semantic_index.npz")
         self.semantic_index = (
@@ -66,98 +93,181 @@ class SearchEngine:
             else None
         )
 
+        total_docs = self.info["total_docs"]
+        self._state = _State(
+            delta=EMPTY_DELTA,
+            doc_stats=doc_stats,
+            ranker=Ranker(total_docs, doc_stats=doc_stats),
+            total_docs=total_docs,
+        )
+
+        self._write_lock = threading.Lock()
+        self.delta_path = os.path.join(index_dir, DELTA_FILE)
+        self._replay_added_documents()
+
+    # ------------------------------------------------------------------
+    # Searching
+    # ------------------------------------------------------------------
+
+    @property
+    def ranker(self):
+        return self._state.ranker
+
     def search(self, query, mode=MATCH_ALL, top_k=10, hybrid_alpha=0.5):
         """
         Runs one query. Returns the ranked results and what the query used.
 
         mode:
-            MATCH_ALL ("all"):      lexical AND search
-            MATCH_ANY ("any"):      lexical OR search
-            MATCH_SEMANTIC ("semantic"): Word2Vec/FastText cosine similarity
-            MATCH_HYBRID ("hybrid"):     combined lexical + semantic ranking
+            MATCH_ALL ("all"):           lexical AND search
+            MATCH_ANY ("any"):           lexical OR search
+            MATCH_SEMANTIC ("semantic"): Word2Vec cosine similarity
+            MATCH_HYBRID ("hybrid"):     lexical OR + semantic, combined
         """
 
+        if mode not in MODES:
+            raise ValueError(f"mode must be one of {MODES}")
+
         start_time = time.perf_counter()
+        state = self._state
+        processed = self.query_processor.process(query)
 
         if mode == MATCH_SEMANTIC:
-            if self.semantic_index is None:
-                raise FileNotFoundError(
-                    "semantic_index.npz not found. Rebuild the index first: "
-                    "python -m src.build_index"
-                )
-            processed = self.query_processor.process(query)
-            ranked = self.semantic_index.search(query, top_k=top_k)
-            elapsed_ms = (time.perf_counter() - start_time) * 1000
-            return {
-                "query": query,
-                "results": ranked,
-                "total_matches": len(ranked),
-                "unknown_terms": processed.unknown_terms,
-                "barrels_used": [],
-                "time_ms": elapsed_ms,
-            }
+            semantic = self._require_semantic()
+            ranked = semantic.search(query, top_k=top_k)
+            return self._output(query, processed, ranked, len(ranked), [], start_time)
+
+        lexical_mode = MATCH_ANY if mode == MATCH_HYBRID else mode
+        postings = self.searcher.fetch(processed.term_ids, state.delta)
 
         if mode == MATCH_HYBRID:
-            processed = self.query_processor.process(query)
-            found = self.searcher.search(processed.term_ids, MATCH_ANY)
             lex_limit = max(top_k * 5, 100) if top_k is not None else None
-            lexical_ranked = self.ranker.rank(found, top_k=lex_limit)
+            lexical_ranked, total = state.ranker.rank_postings(
+                postings, lexical_mode, top_k=lex_limit
+            )
 
             if self.semantic_index is not None:
-                sem_top = self.semantic_index.search(query, top_k=lex_limit)
-                sem_scores = dict(sem_top)
-                missing_lex_ids = [
-                    doc_id for doc_id, _ in lexical_ranked
-                    if doc_id not in sem_scores
-                ]
-                if missing_lex_ids:
+                sem_scores = dict(self.semantic_index.search(query, top_k=lex_limit))
+                missing = [d for d, _ in lexical_ranked if d not in sem_scores]
+                if missing:
                     sem_scores.update(
-                        self.semantic_index.score_documents(query, doc_ids=missing_lex_ids)
+                        self.semantic_index.score_documents(query, doc_ids=missing)
                     )
                 ranked = combine_hybrid_scores(
-                    lexical_ranked,
-                    sem_scores,
-                    alpha=hybrid_alpha,
-                    top_k=top_k,
+                    lexical_ranked, sem_scores, alpha=hybrid_alpha, top_k=top_k
                 )
-                total_matches = len(found.matches) or len(ranked)
+                total = max(total, len(ranked))
             else:
                 ranked = lexical_ranked[:top_k] if top_k is not None else lexical_ranked
-                total_matches = len(found.matches)
+        else:
+            ranked, total = state.ranker.rank_postings(postings, lexical_mode, top_k=top_k)
 
-            elapsed_ms = (time.perf_counter() - start_time) * 1000
-            barrels_used = sorted({
-                self.barrel_index.get_barrel_id(term_id)
-                for term_id in processed.term_ids
-            })
-            return {
-                "query": query,
-                "results": ranked,
-                "total_matches": total_matches,
-                "unknown_terms": processed.unknown_terms,
-                "barrels_used": barrels_used,
-                "time_ms": elapsed_ms,
-            }
+        return self._output(query, processed, ranked, total,
+                            self._barrels_used(processed.term_ids), start_time)
 
-        processed = self.query_processor.process(query)
-        found = self.searcher.search(processed.term_ids, mode)
-        ranked = self.ranker.rank(found, top_k)
+    def _require_semantic(self):
+        if self.semantic_index is None:
+            raise FileNotFoundError(
+                "semantic_index.npz not found. Rebuild the index first: "
+                "python -m src.build_index"
+            )
+        return self.semantic_index
 
-        elapsed_ms = (time.perf_counter() - start_time) * 1000
+    def _barrels_used(self, term_ids):
+        directory = self.barrel_index.directory
+        used = set()
+        for term_id in term_ids:
+            if directory is not None and term_id < len(directory):
+                barrel = int(directory[term_id]["barrel"])
+                if barrel >= 0:
+                    used.add(barrel)
+        return sorted(used)
 
-        barrels_used = sorted({
-            self.barrel_index.get_barrel_id(term_id)
-            for term_id in processed.term_ids
-        })
-
+    @staticmethod
+    def _output(query, processed, ranked, total, barrels_used, start_time):
         return {
             "query": query,
             "results": ranked,                    # [(doc_id, score), ...]
-            "total_matches": len(found.matches),
+            "total_matches": total,
             "unknown_terms": processed.unknown_terms,
             "barrels_used": barrels_used,
-            "time_ms": elapsed_ms,
+            "time_ms": (time.perf_counter() - start_time) * 1000,
         }
+
+    # ------------------------------------------------------------------
+    # Adding documents
+    # ------------------------------------------------------------------
+
+    def add_document(self, document):
+        """
+        Indexes one new document (with its doc_id already assigned) so it is
+        searchable straight away, and logs it so it survives a restart.
+
+        Searches running at the same time are not blocked: they keep using
+        the previous snapshot until the new one is published.
+        """
+
+        with self._write_lock:
+            new_terms = self._apply_document(document)
+
+            with open(self.delta_path, "a", encoding="utf-8") as file:
+                file.write(json.dumps(document, ensure_ascii=False) + "\n")
+                file.flush()
+                os.fsync(file.fileno())
+
+        return {
+            "doc_id": document["doc_id"],
+            "new_terms": new_terms,
+            "total_terms": len(self.lexicon.term_to_id),
+            "total_docs": self.info["total_docs"],
+            "total_barrels": self.info["num_barrels"],
+        }
+
+    def _apply_document(self, document):
+        doc_id = int(document["doc_id"])
+        tokenized = tokenize_document(document)
+
+        old_terms = self.lexicon.next_id
+        for name in ("title", "content", "context"):
+            self.lexicon.add_terms(tokenized[name])
+
+        term_fields = document_term_fields(self.lexicon, tokenized)
+
+        state = self._state
+        doc_stats = state.doc_stats or DocStats(np.zeros((0, 3)), np.zeros(0))
+        doc_stats = doc_stats.with_document(
+            doc_id,
+            [len(tokenized[name]) for name in ("title", "content", "context")],
+            answer_length(document),
+        )
+        total_docs = state.total_docs + 1
+
+        if self.semantic_index is not None:
+            self.semantic_index.add_document(
+                doc_id, tokenized["title"], tokenized["content"], tokenized["context"]
+            )
+
+        new_state = _State(
+            delta=state.delta.with_document(doc_id, term_fields),
+            doc_stats=doc_stats,
+            ranker=Ranker(total_docs, doc_stats=doc_stats),
+            total_docs=total_docs,
+        )
+
+        # Publish: a single reference assignment, atomic for readers
+        self._state = new_state
+        self.searcher.delta = new_state.delta
+        self.info["total_docs"] = total_docs
+        self.info["unique_terms"] = self.lexicon.next_id
+
+        return self.lexicon.next_id - old_terms
+
+    def _replay_added_documents(self):
+        if not os.path.exists(self.delta_path):
+            return
+        with open(self.delta_path, "r", encoding="utf-8") as file:
+            for line in file:
+                if line.strip():
+                    self._apply_document(json.loads(line))
 
 
 def lookup_titles(docs_path, doc_ids):
