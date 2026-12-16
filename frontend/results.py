@@ -165,7 +165,7 @@ def shorten(text, max_words):
     if len(words) <= max_words:
         return text, False
 
-    return " ".join(words[:max_words]) + " ΓÇª", True
+    return " ".join(words[:max_words]) + " …", True
 
 
 def make_snippet(text, terms, max_words=SNIPPET_WORDS):
@@ -194,9 +194,9 @@ def make_snippet(text, terms, max_words=SNIPPET_WORDS):
     snippet = " ".join(words[start:end])
 
     if start > 0:
-        snippet = "ΓÇª " + snippet
+        snippet = "… " + snippet
     if end < len(words):
-        snippet = snippet + " ΓÇª"
+        snippet = snippet + " …"
 
     return snippet
 
@@ -334,7 +334,7 @@ def render_statistics(output, fetch_ms):
         details.append(f"Documents for this page fetched in {fetch_ms:.1f} ms")
 
     if details:
-        st.caption(" ┬╖ ".join(details))
+        st.caption(" · ".join(details))
 
     unknown = output.get("unknown_terms") or []
 
@@ -343,7 +343,7 @@ def render_statistics(output, fetch_ms):
     if related:
         st.caption(
             "Related words (Word2Vec): "
-            + " ┬╖ ".join(f"**{word}** ΓåÆ {', '.join(similar)}" for word, similar in related.items())
+            + " · ".join(f"**{word}** → {', '.join(similar)}" for word, similar in related.items())
         )
 
     if output.get("mode") == "hybrid" and not output.get("semantic_used"):
@@ -478,8 +478,8 @@ def render_result(rank, doc_id, score, top_score, document, terms,
         context_hits = sum(count_hits(passage, terms) for passage in passages)
 
         st.caption(
-            f"{hits_label}: question {count_hits(title, terms)} ┬╖ "
-            f"answer {count_hits(content, terms)} ┬╖ context {context_hits}"
+            f"{hits_label}: question {count_hits(title, terms)} · "
+            f"answer {count_hits(content, terms)} · context {context_hits}"
         )
 
         # Context: the best passage as a snippet, every passage in an expander
@@ -543,7 +543,7 @@ def render_pagination(page, total_pages):
         )
 
     with next_col:
-        st.button("Next ΓåÆ", key="lcqa_next_page", disabled=page >= total_pages - 1,
+        st.button("Next →", key="lcqa_next_page", disabled=page >= total_pages - 1,
                   on_click=change_page, args=(1,))
 
 
@@ -585,7 +585,7 @@ def render_results(output, get_documents):
     hits_label = "Query and related words found" if related else "Query words found"
 
     st.markdown(
-        f'<div class="lcqa-results-heading">Showing results {start + 1}ΓÇô'
+        f'<div class="lcqa-results-heading">Showing results {start + 1}–'
         f'{start + len(page_results)} of {len(results)}</div>',
         unsafe_allow_html=True,
     )

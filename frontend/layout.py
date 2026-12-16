@@ -8,7 +8,7 @@ MODE_OPTIONS = {
     "AND (all words)": MATCH_ALL,
     "OR (any word)": MATCH_ANY,
     "Hybrid (Lexical + Semantic)": MATCH_HYBRID,
-    "Semantic (Word2Vec / FastText)": MATCH_SEMANTIC,
+    "Semantic (Word2Vec)": MATCH_SEMANTIC,
 }
 
 # Shown under the mode selector, so people know what the choice does
@@ -16,7 +16,7 @@ MODE_HINTS = {
     MATCH_ALL: "Every query word must appear in the document.",
     MATCH_ANY: "Documents that contain at least one query word.",
     MATCH_HYBRID: "Exact TF-IDF matches combined with semantic similarity.",
-    MATCH_SEMANTIC: "Finds related meanings with SPPMI-SVD and FastText subwords.",
+    MATCH_SEMANTIC: "Finds related meanings using Word2Vec embeddings with character n-gram fallback.",
 }
 
 SAMPLE_QUERIES = [
@@ -116,7 +116,7 @@ def render_sidebar(engine_info=None):
         st.markdown(
             '<dl class="lcqa-arch">'
             '<dt>Lexical index</dt><dd>Position-balanced barrels with TF-IDF ranking</dd>'
-            '<dt>Semantic index</dt><dd>SPPMI-SVD with FastText subwords</dd>'
+            '<dt>Semantic index</dt><dd>Word2Vec embeddings with character n-gram fallback</dd>'
             '<dt>Storage</dt><dd>Byte-offset JSONL document store</dd>'
             '</dl>',
             unsafe_allow_html=True,
