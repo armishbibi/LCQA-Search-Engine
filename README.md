@@ -89,21 +89,41 @@ See `docs/dataset_schema.md` for details. The full dataset (529 MB) is not store
 
 ## 5. Setup and Usage
 
-```bash
-# 1. Install dependencies (includes gensim for Word2Vec)
-pip install -r requirements.txt
+**Use Python 3.13.** Semantic and hybrid search need gensim (Word2Vec), and
+gensim 4.4.0 has Windows wheels only for Python 3.9–3.13. On Python 3.14,
+pip would try to compile it and fail with "Microsoft Visual C++ 14.0 or
+greater is required". There, `requirements.txt` skips gensim and the engine
+runs with keyword search only.
+
+```powershell
+# 1. Create a Python 3.13 environment and install dependencies (Windows)
+py -3.13 -m venv .venv
+.venv\Scripts\activate
+python -m pip install -r requirements.txt
 
 # 2. (Optional) Create data/processed/documents.jsonl from the raw files in data/raw/
 python -m src.preprocessing
 
-# 3. Build the indexes into indexes/
+# 3. Build the indexes into indexes/ (about 7 minutes for 66K documents)
 #    Uses data/processed/documents.jsonl if present, otherwise the 20-document sample.
 #    Rebuild after pulling changes to the index format.
+#    The last line printed says whether semantic search is available.
 python -m src.build_index
 
 # 4. Launch the web interface (plain "streamlit run" fails with "No module named src")
 python -m streamlit run frontend/app.py   # from the project root
 ```
+
+The search page offers four modes:
+
+| Mode | What it does |
+|---|---|
+| AND (all words) | Keyword search; documents must contain every query word (BM25F ranking) |
+| OR (any word) | Keyword search; documents may contain any query word |
+| Semantic | Word2Vec meaning search: finds "wudu" answers for "ablution", "usury" for "riba" |
+| Hybrid | 0.5 × keyword score + 0.5 × semantic similarity |
+
+Semantic and hybrid results show the related words Word2Vec found for each query word.
 
 Command-line search and tests:
 
@@ -122,8 +142,10 @@ Measured on a laptop with 16 GB RAM:
 
 | Requirement | Limit | Measured (worst case) |
 |---|---|---|
-| Single-word search | 500 ms | 96 ms |
-| Five-word search | 1.5 s | 391 ms |
+| Single-word search (keyword) | 500 ms | 96 ms |
+| Five-word search (keyword) | 1.5 s | 391 ms |
+| Semantic search, 1–5 words | 500 ms / 1.5 s | 4 ms |
+| Hybrid search, 1–5 words | 500 ms / 1.5 s | 127 ms |
 | RAM while searching | 2 GB | 0.47 GB |
 | RAM during full build | 2 GB | 0.98 GB |
 | Index a new document | 1 minute | 74 ms |
