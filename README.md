@@ -101,8 +101,8 @@ python -m src.preprocessing
 #    Rebuild after pulling changes to the index format.
 python -m src.build_index
 
-# 4. Launch the web interface
-streamlit run frontend/app.py
+# 4. Launch the web interface (plain "streamlit run" fails with "No module named src")
+python -m streamlit run frontend/app.py   # from the project root
 ```
 
 Command-line search and tests:
