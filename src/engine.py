@@ -37,7 +37,7 @@ from src.query_processor import QueryProcessor
 from src.ranking import DocStats, Ranker, combine_hybrid_scores
 from src.search import EMPTY_DELTA, MATCH_ALL, MATCH_ANY, DeltaIndex, Searcher
 from src.semantic import GENSIM_MISSING_MESSAGE, SemanticIndex, SemanticUnavailableError
-from src.tokenizer import tokenize_document
+from src.tokenizer import tokenize_document, tokenize_text
 
 MATCH_SEMANTIC = "semantic"
 MATCH_HYBRID = "hybrid"
@@ -140,7 +140,7 @@ class SearchEngine:
             semantic = self._require_semantic()
             ranked = semantic.search(query, top_k=top_k)
             return self._output(query, processed, ranked, len(ranked), [], start_time,
-                                semantic_used=True)
+                                mode, semantic_used=True)
 
         lexical_mode = MATCH_ANY if mode == MATCH_HYBRID else mode
         postings = self.searcher.fetch(processed.term_ids, state.delta)
@@ -168,7 +168,7 @@ class SearchEngine:
             ranked, total = state.ranker.rank_postings(postings, lexical_mode, top_k=top_k)
 
         return self._output(query, processed, ranked, total,
-                            self._barrels_used(processed.term_ids), start_time,
+                            self._barrels_used(processed.term_ids), start_time, mode,
                             semantic_used=mode == MATCH_HYBRID and self.semantic_available)
 
     def _require_semantic(self):
@@ -186,9 +186,22 @@ class SearchEngine:
                     used.add(barrel)
         return sorted(used)
 
-    @staticmethod
-    def _output(query, processed, ranked, total, barrels_used, start_time,
-                semantic_used=False):
+    def related_terms(self, query, per_word=3):
+        """
+        Words close in meaning to each query word, from the Word2Vec vectors
+        ({query word: [similar words]}). Shows why semantic results match.
+        """
+        if self.semantic_index is None:
+            return {}
+        related = {}
+        for word in dict.fromkeys(tokenize_text(query)):
+            similar = [w for w, _ in self.semantic_index.most_similar(word, topn=per_word)]
+            if similar:
+                related[word] = similar
+        return related
+
+    def _output(self, query, processed, ranked, total, barrels_used, start_time,
+                mode, semantic_used=False):
         return {
             "query": query,
             "results": ranked,                    # [(doc_id, score), ...]
@@ -196,8 +209,10 @@ class SearchEngine:
             "unknown_terms": processed.unknown_terms,
             "barrels_used": barrels_used,
             "time_ms": (time.perf_counter() - start_time) * 1000,
+            "mode": mode,
             # False for hybrid without a semantic index (keyword results only)
             "semantic_used": semantic_used,
+            "related_terms": self.related_terms(query) if semantic_used else {},
         }
 
     # ------------------------------------------------------------------

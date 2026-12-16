@@ -258,3 +258,20 @@ def test_training_without_gensim_gives_clear_error(monkeypatch):
         SemanticIndex(vector_size=10).build([tokenize_document({
             "doc_id": 1, "title": "prayer", "content": "daily prayer", "context": "",
         })])
+
+
+@pytest.mark.skipif(not HAS_GENSIM, reason="gensim is not installed")
+def test_output_reports_mode_and_related_words(sample_index):
+    engine = SearchEngine(sample_index)
+
+    lexical = engine.search("allah", top_k=3)
+    assert lexical["mode"] == "all"
+    assert lexical["related_terms"] == {}
+
+    for mode in ("semantic", "hybrid"):
+        output = engine.search("allah", mode, top_k=3)
+        assert output["mode"] == mode
+        assert output["semantic_used"] is True
+        assert output["results"]
+        related = output["related_terms"]["allah"]
+        assert 1 <= len(related) <= 3 and "allah" not in related
