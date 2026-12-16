@@ -1,4 +1,9 @@
-numpy
-gensim>=4.4
-streamlit
+numpy>=1.26
+streamlit>=1.40
 pytest
+
+# Optional: semantic search (Word2Vec). gensim 4.4.0 has Windows wheels for
+# Python 3.9-3.13 only; on 3.14 pip would try to compile it and fail without
+# Microsoft C++ Build Tools, so it is skipped there and the project runs with
+# keyword search only. Use Python 3.13 for semantic search.
+gensim==4.4.0; python_version < "3.14"

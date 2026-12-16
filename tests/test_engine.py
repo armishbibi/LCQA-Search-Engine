@@ -14,6 +14,9 @@ import src.build_index as build_index
 from src.barrels import count_positions
 from src.engine import SearchEngine, lookup_titles
 from src.search import MATCH_ANY
+from src.semantic import SemanticIndex, SemanticUnavailableError, gensim_available
+
+HAS_GENSIM = gensim_available()
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SAMPLE_PATH = os.path.join(REPO_ROOT, "data", "sample", "sample_documents.jsonl")
@@ -45,7 +48,7 @@ def sample_index(tmp_path, monkeypatch):
 
 def test_build_writes_all_index_files(sample_index):
     for name in ("lexicon.json", "forward_index.bin", "forward_directory.npy",
-                 "doc_stats.npy", "semantic_index.npz", "index_info.json",
+                 "doc_stats.npy", "index_info.json",
                  os.path.join("barrels", "barrel_ranges.json"),
                  os.path.join("barrels", "term_directory.npy"),
                  os.path.join("barrels", "barrel_0.bin")):
@@ -56,6 +59,8 @@ def test_build_writes_all_index_files(sample_index):
 
     assert info["total_docs"] == 20
     assert info["num_barrels"] > 1
+    assert info["semantic_available"] == HAS_GENSIM
+    assert os.path.exists(os.path.join(sample_index, "semantic_index.npz")) == HAS_GENSIM
 
 
 def test_barrels_are_balanced(sample_index):
@@ -160,7 +165,8 @@ def test_added_document_is_searchable_and_survives_restart(sample_index):
 
     found = engine.search("qwzakatqw gold")
     assert [d for d, _ in found["results"]] == [21]
-    assert engine.search("qwzakatqw", mode="semantic", top_k=3)["results"]
+    if engine.semantic_available:
+        assert engine.search("qwzakatqw", mode="semantic", top_k=3)["results"]
 
     # Old documents are still found together with the new one
     allah = {d for d, _ in engine.search("allah", top_k=None)["results"]}
@@ -205,3 +211,67 @@ def test_adding_documents_does_not_block_searches(sample_index):
     assert not errors
     found = {d for d, _ in engine.search("qwaddedqw", top_k=None)["results"]}
     assert found == set(range(100, 120))
+
+
+def test_build_without_gensim_keeps_keyword_search(tmp_path, monkeypatch):
+    """Without gensim the index still builds; only semantic search is off."""
+
+    monkeypatch.setattr(build_index, "gensim_available", lambda: False)
+    index_dir = build_sample_index(tmp_path, monkeypatch, max_positions=2000)
+
+    assert not os.path.exists(os.path.join(index_dir, "semantic_index.npz"))
+    assert not os.path.exists(os.path.join(index_dir, build_index.CORPUS_FILE))
+    with open(os.path.join(index_dir, "index_info.json"), encoding="utf-8") as file:
+        assert json.load(file)["semantic_available"] is False
+
+    engine = SearchEngine(index_dir)
+    assert not engine.semantic_available
+
+    # Keyword search (AND / OR) works as normal
+    assert 1 in {d for d, _ in engine.search("allah", top_k=None)["results"]}
+    assert engine.search("allah knows", MATCH_ANY, top_k=5)["results"]
+
+    # Semantic mode says clearly why it is unavailable
+    with pytest.raises(SemanticUnavailableError, match="gensim"):
+        engine.search("allah", "semantic")
+
+    # Hybrid falls back to keyword results and reports it
+    hybrid = engine.search("allah", "hybrid", top_k=5)
+    assert hybrid["results"]
+    assert hybrid["semantic_used"] is False
+
+    # Adding documents still works
+    engine.add_document({"doc_id": 500, "title": "qwnogensimqw", "content": "x",
+                         "context": "y", "metadata": {}})
+    assert [d for d, _ in engine.search("qwnogensimqw")["results"]] == [500]
+
+
+def test_training_without_gensim_gives_clear_error(monkeypatch):
+    import sys
+    from src.tokenizer import tokenize_document
+
+    monkeypatch.setitem(sys.modules, "gensim", None)
+    monkeypatch.setitem(sys.modules, "gensim.models", None)
+
+    assert not gensim_available()
+    with pytest.raises(SemanticUnavailableError, match="pip install gensim"):
+        SemanticIndex(vector_size=10).build([tokenize_document({
+            "doc_id": 1, "title": "prayer", "content": "daily prayer", "context": "",
+        })])
+
+
+@pytest.mark.skipif(not HAS_GENSIM, reason="gensim is not installed")
+def test_output_reports_mode_and_related_words(sample_index):
+    engine = SearchEngine(sample_index)
+
+    lexical = engine.search("allah", top_k=3)
+    assert lexical["mode"] == "all"
+    assert lexical["related_terms"] == {}
+
+    for mode in ("semantic", "hybrid"):
+        output = engine.search("allah", mode, top_k=3)
+        assert output["mode"] == mode
+        assert output["semantic_used"] is True
+        assert output["results"]
+        related = output["related_terms"]["allah"]
+        assert 1 <= len(related) <= 3 and "allah" not in related

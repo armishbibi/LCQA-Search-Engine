@@ -1,4 +1,4 @@
-"""
+﻿"""
 Search results display for the LCQA-Islamic search engine (Afrasyab).
 
 Agreed interface:
@@ -106,6 +106,17 @@ def get_query_terms(output):
     return {term for term in tokenize_text(output.get("query", "")) if term not in unknown}
 
 
+def get_related_terms(output):
+    """
+    Words close in meaning to the query words (from Word2Vec), as a set.
+    Only semantic and hybrid searches return them.
+    """
+
+    related = output.get("related_terms") or {}
+
+    return {word for words in related.values() for word in words}
+
+
 def highlight(text, terms):
     """
     Returns the text as safe HTML, with every query word wrapped in <mark>.
@@ -154,7 +165,7 @@ def shorten(text, max_words):
     if len(words) <= max_words:
         return text, False
 
-    return " ".join(words[:max_words]) + " …", True
+    return " ".join(words[:max_words]) + " ΓÇª", True
 
 
 def make_snippet(text, terms, max_words=SNIPPET_WORDS):
@@ -183,9 +194,9 @@ def make_snippet(text, terms, max_words=SNIPPET_WORDS):
     snippet = " ".join(words[start:end])
 
     if start > 0:
-        snippet = "… " + snippet
+        snippet = "ΓÇª " + snippet
     if end < len(words):
-        snippet = snippet + " …"
+        snippet = snippet + " ΓÇª"
 
     return snippet
 
@@ -300,9 +311,17 @@ def render_statistics(output, fetch_ms):
     else:
         barrel_value = str(len(barrels))
 
+    if output.get("mode") == "semantic":
+        # Semantic search compares document vectors, not barrel postings
+        barrel_value = "0 (vectors)"
+
+    matches_label = (
+        "Similar documents" if output.get("mode") == "semantic" else "Matching documents"
+    )
+
     matches_col, ranked_col, time_col, barrels_col = st.columns(4)
 
-    matches_col.metric("Matching documents", f"{output.get('total_matches', 0):,}")
+    matches_col.metric(matches_label, f"{output.get('total_matches', 0):,}")
     ranked_col.metric("Ranked results", f"{len(results):,}")
     time_col.metric("Search time", f"{output.get('time_ms', 0.0):.1f} ms")
     barrels_col.metric("Barrels loaded", barrel_value)
@@ -315,25 +334,74 @@ def render_statistics(output, fetch_ms):
         details.append(f"Documents for this page fetched in {fetch_ms:.1f} ms")
 
     if details:
-        st.caption(" · ".join(details))
+        st.caption(" ┬╖ ".join(details))
 
     unknown = output.get("unknown_terms") or []
 
-    if unknown:
+    related = output.get("related_terms") or {}
+
+    if related:
+        st.caption(
+            "Related words (Word2Vec): "
+            + " ┬╖ ".join(f"**{word}** ΓåÆ {', '.join(similar)}" for word, similar in related.items())
+        )
+
+    if output.get("mode") == "hybrid" and not output.get("semantic_used"):
+        st.warning(
+            "Semantic search is not available for this index, so these are "
+            "keyword (OR) results only."
+        )
+
+    if unknown and output.get("mode") != "semantic":
         st.warning("Not in the index, so left out of the search: " + ", ".join(unknown))
 
 
-def render_ranking_explanation():
+SEMANTIC_EXPLANATION = (
+    "**Semantic search (Word2Vec).** Word2Vec is trained on the whole "
+    "collection, so words used in similar contexts get similar vectors "
+    "(salah Γëê namaz Γëê prayer). Each document is the IDF- and field-weighted "
+    "average of its word vectors (question 3.0, answer 1.0, context 0.5), and "
+    "the query is encoded the same way. The score is the **cosine "
+    "similarity** between the two, from 0 to 1, so a document can match "
+    "without containing the exact query words. Misspelled or unseen words "
+    "fall back to character n-gram vectors (FastText-style)."
+)
+
+HYBRID_EXPLANATION = (
+    "**Hybrid search.** The keyword (OR) BM25F scores are divided by the best "
+    "keyword score so they run from 0 to 1, then averaged with the semantic "
+    "cosine similarity: **score = 0.5 ├ù keyword + 0.5 ├ù semantic**. Documents "
+    "that both contain the words and match the meaning rise to the top."
+)
+
+
+def render_ranking_explanation(mode=None):
     """A short note on the scoring, for users and for the viva demo."""
 
     with st.expander("How are these results ranked?"):
+
+        if mode == "semantic":
+            st.markdown(SEMANTIC_EXPLANATION)
+            return
+
+        if mode == "hybrid":
+            st.markdown(HYBRID_EXPLANATION + "\n\n" + SEMANTIC_EXPLANATION)
+            st.markdown("**Keyword part:**")
+
         st.markdown(
-            "Each result's score is a field-weighted TF-IDF:\n\n"
-            "- for every query word, **idf = ln((N + 1) / (df + 1)) + 1**, "
-            "so rare words count more than common ones\n"
-            "- in each field the word gets **1 + ln(tf)**, so repeating a word "
-            "helps less and less\n"
-            "- field weights: **question 3.0, answer 1.0, context 0.5**\n\n"
+            "Each result's score combines three signals:\n\n"
+            "1. **Word frequency (BM25F).** For every query word, "
+            "**idf = ln(1 + (N ΓêÆ df + 0.5) / (df + 0.5))**, so rare words "
+            "count more than common ones. The word's count in each field is "
+            "weighted (**question 3.0, answer 1.0, context 0.5**) and divided "
+            "by the field's length relative to the average, then saturated "
+            "with **k1 = 1.2, b = 0.75**, so repeating a word helps less "
+            "and less.\n"
+            "2. **Word position.** The top 200 candidates get a bonus when "
+            "the query words appear close together (within 5 words) and "
+            "when they appear near the start of the question or answer.\n"
+            "3. **Metadata.** A small bonus for fuller answers, based on "
+            "the document's answer length.\n\n"
             "Ties go to the lower document ID. The bar next to each score "
             "compares it with the top result."
         )
@@ -345,7 +413,9 @@ def render_no_results(output):
     unknown = output.get("unknown_terms") or []
     known = get_query_terms(output)
 
-    if not known and unknown:
+    if output.get("mode") == "semantic":
+        st.info("No document is close in meaning to this query. Try other words.")
+    elif not known and unknown:
         st.info("None of these words are in the index. Check the spelling or try other words.")
     else:
         st.info(
@@ -354,7 +424,8 @@ def render_no_results(output):
         )
 
 
-def render_result(rank, doc_id, score, top_score, document, terms):
+def render_result(rank, doc_id, score, top_score, document, terms,
+                  hits_label="Query words found"):
     """One result: rank, score, question, answer and supporting context."""
 
     with st.container(border=True):
@@ -407,8 +478,8 @@ def render_result(rank, doc_id, score, top_score, document, terms):
         context_hits = sum(count_hits(passage, terms) for passage in passages)
 
         st.caption(
-            f"Query words found: question {count_hits(title, terms)} · "
-            f"answer {count_hits(content, terms)} · context {context_hits}"
+            f"{hits_label}: question {count_hits(title, terms)} ┬╖ "
+            f"answer {count_hits(content, terms)} ┬╖ context {context_hits}"
         )
 
         # Context: the best passage as a snippet, every passage in an expander
@@ -462,7 +533,7 @@ def render_pagination(page, total_pages):
     previous_col, info_col, next_col = st.columns([1, 2, 1])
 
     with previous_col:
-        st.button("← Previous", key="lcqa_previous_page", disabled=page == 0,
+        st.button("ΓåÉ Previous", key="lcqa_previous_page", disabled=page == 0,
                   on_click=change_page, args=(-1,))
 
     with info_col:
@@ -472,7 +543,7 @@ def render_pagination(page, total_pages):
         )
 
     with next_col:
-        st.button("Next →", key="lcqa_next_page", disabled=page >= total_pages - 1,
+        st.button("Next ΓåÆ", key="lcqa_next_page", disabled=page >= total_pages - 1,
                   on_click=change_page, args=(1,))
 
 
@@ -506,10 +577,15 @@ def render_results(output, get_documents):
     fetch_ms = (time.perf_counter() - fetch_start) * 1000
 
     render_statistics(output, fetch_ms)
-    render_ranking_explanation()
+    render_ranking_explanation(output.get("mode"))
+
+    # Semantic results may match through related words, so mark those too
+    related = get_related_terms(output)
+    terms = terms | related
+    hits_label = "Query and related words found" if related else "Query words found"
 
     st.markdown(
-        f'<div class="lcqa-results-heading">Showing results {start + 1}–'
+        f'<div class="lcqa-results-heading">Showing results {start + 1}ΓÇô'
         f'{start + len(page_results)} of {len(results)}</div>',
         unsafe_allow_html=True,
     )
@@ -518,7 +594,7 @@ def render_results(output, get_documents):
 
     for offset, (doc_id, score) in enumerate(page_results):
         render_result(start + offset + 1, doc_id, score, top_score,
-                      documents.get(doc_id), terms)
+                      documents.get(doc_id), terms, hits_label)
 
     if total_pages > 1:
         render_pagination(page, total_pages)
