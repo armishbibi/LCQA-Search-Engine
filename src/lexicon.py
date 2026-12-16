@@ -49,8 +49,9 @@ class Lexicon:
             "id_to_term": self.id_to_term
         }
 
+        # json.dumps uses the fast C encoder; json.dump to a file does not
         with open(filepath, "w", encoding="utf-8") as file:
-            json.dump(data, file, ensure_ascii=False)
+            file.write(json.dumps(data, ensure_ascii=False))
 
     @classmethod
     def load(cls, filepath):

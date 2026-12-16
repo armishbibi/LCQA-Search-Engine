@@ -44,8 +44,11 @@ def sample_index(tmp_path, monkeypatch):
 
 
 def test_build_writes_all_index_files(sample_index):
-    for name in ("lexicon.json", "forward_index.json", "inverted_index.json",
-                 "index_info.json", os.path.join("barrels", "barrel_ranges.json")):
+    for name in ("lexicon.json", "forward_index.bin", "forward_directory.npy",
+                 "doc_stats.npy", "semantic_index.npz", "index_info.json",
+                 os.path.join("barrels", "barrel_ranges.json"),
+                 os.path.join("barrels", "term_directory.npy"),
+                 os.path.join("barrels", "barrel_0.bin")):
         assert os.path.exists(os.path.join(sample_index, name))
 
     with open(os.path.join(sample_index, "index_info.json"), encoding="utf-8") as file:
@@ -59,14 +62,14 @@ def test_barrels_are_balanced(sample_index):
     barrel_dir = os.path.join(sample_index, "barrels")
     engine = SearchEngine(sample_index)
 
-    for barrel_id in range(engine.info["num_barrels"]):
-        with open(os.path.join(barrel_dir, f"barrel_{barrel_id}.json"), encoding="utf-8") as file:
-            barrel = json.load(file)
+    directory = engine.barrel_index.directory
 
-        size = sum(count_positions(postings) for postings in barrel.values())
+    for barrel_id in range(engine.info["num_barrels"]):
+        in_barrel = directory[directory["barrel"] == barrel_id]
+        size = int(in_barrel["npos"].sum())
 
         # Within the limit, unless one term alone is bigger than the limit
-        assert size <= 2000 or len(barrel) == 1
+        assert size <= 2000 or len(in_barrel) == 1
 
 
 def test_single_word_search_from_disk(sample_index):
@@ -126,3 +129,79 @@ def test_lookup_titles():
 def test_missing_index_gives_clear_error(tmp_path):
     with pytest.raises(FileNotFoundError, match="build_index"):
         SearchEngine(str(tmp_path))
+
+
+# ---------------------------------------------------------------------------
+# Dynamic indexing: added documents are searchable at once, survive a
+# restart, and never block searches that are running.
+# ---------------------------------------------------------------------------
+
+def test_added_document_is_searchable_and_survives_restart(sample_index):
+    import shutil
+    from frontend.document_store import DocumentStore
+    from src.document_adder import DocumentAdder
+
+    docs_path = os.path.join(os.path.dirname(sample_index), "documents.jsonl")
+    shutil.copy(SAMPLE_PATH, docs_path)
+
+    engine = SearchEngine(sample_index)
+    adder = DocumentAdder(engine, DocumentStore(docs_path), sample_index)
+
+    result = adder.add_document({
+        "title": "Is qwzakatqw due on jewellery",
+        "content": "Yes, qwzakatqw is due on gold jewellery kept as savings.",
+        "context": "A hadith about gold.",
+        "metadata": {"answer_length": 9, "context_length": 4},
+    })
+
+    assert result["doc_id"] == 21
+    assert result["new_terms"] >= 1
+    assert engine.info["total_docs"] == 21
+
+    found = engine.search("qwzakatqw gold")
+    assert [d for d, _ in found["results"]] == [21]
+    assert engine.search("qwzakatqw", mode="semantic", top_k=3)["results"]
+
+    # Old documents are still found together with the new one
+    allah = {d for d, _ in engine.search("allah", top_k=None)["results"]}
+    assert 1 in allah
+
+    restarted = SearchEngine(sample_index)
+    assert restarted.info["total_docs"] == 21
+    assert [d for d, _ in restarted.search("qwzakatqw")["results"]] == [21]
+
+
+def test_adding_documents_does_not_block_searches(sample_index):
+    import threading
+
+    engine = SearchEngine(sample_index)
+    errors = []
+    stop = threading.Event()
+
+    def keep_searching():
+        try:
+            while not stop.is_set():
+                engine.search("allah knows best", "any", top_k=5)
+                engine.search("allah", "hybrid", top_k=5)
+        except Exception as error:  # pragma: no cover - reported below
+            errors.append(error)
+
+    reader = threading.Thread(target=keep_searching)
+    reader.start()
+
+    try:
+        for i in range(20):
+            engine.add_document({
+                "doc_id": 100 + i,
+                "title": f"qwaddedqw question {i}",
+                "content": "allah knows best",
+                "context": "context",
+                "metadata": {},
+            })
+    finally:
+        stop.set()
+        reader.join()
+
+    assert not errors
+    found = {d for d, _ in engine.search("qwaddedqw", top_k=None)["results"]}
+    assert found == set(range(100, 120))

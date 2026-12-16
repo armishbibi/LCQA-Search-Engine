@@ -34,7 +34,8 @@ def test_rarer_term_scores_higher():
 
 
 def test_idf_formula():
-    assert Ranker(total_docs=9).idf(4) == pytest.approx(math.log(10 / 5) + 1)
+    # BM25: ln(1 + (N - df + 0.5) / (df + 0.5))
+    assert Ranker(total_docs=9).idf(4) == pytest.approx(math.log(1 + 5.5 / 4.5))
 
 
 def test_more_occurrences_score_higher_but_sublinearly():
@@ -118,3 +119,70 @@ def test_end_to_end_no_match(index_env):
     found = Searcher(index_env.new_barrel_index(), index_env.barrel_dir).search(q.term_ids)
 
     assert Ranker(index_env.total_docs).rank(found) == []
+
+
+# ---------------------------------------------------------------------------
+# BM25 length normalisation, word position and metadata
+# ---------------------------------------------------------------------------
+
+from src.postings import TermPostings
+from src.ranking import DocStats
+
+
+def stats(lengths, answers):
+    return DocStats(lengths, answers)
+
+
+def test_shorter_document_wins_for_equal_frequency():
+    # doc 1 and doc 2 both have "zakat" once in content; doc 2's content is 10x longer
+    doc_stats = stats([[0, 0, 0], [5, 10, 50], [5, 100, 50]], [0, 10, 10])
+    postings = {7: TermPostings.from_dict({1: {"content": [3]}, 2: {"content": [3]}})}
+
+    ranked, total = Ranker(total_docs=2, doc_stats=doc_stats).rank_postings(postings, "all")
+
+    assert total == 2
+    assert [doc for doc, _ in ranked] == [1, 2]
+
+
+def test_early_position_beats_late_position():
+    postings = {7: TermPostings.from_dict({1: {"context": [400]}, 2: {"context": [0]}})}
+
+    ranked, _ = Ranker(total_docs=10).rank_postings(postings, "all")
+
+    assert [doc for doc, _ in ranked] == [2, 1]
+
+
+def test_substantive_answer_metadata_breaks_near_ties():
+    doc_stats = stats([[0, 0, 0], [5, 20, 50], [5, 20, 50]], [0, 2, 150])
+    postings = {7: TermPostings.from_dict({1: {"content": [3]}, 2: {"content": [3]}})}
+
+    ranked, _ = Ranker(total_docs=10, doc_stats=doc_stats).rank_postings(postings, "all")
+
+    assert [doc for doc, _ in ranked] == [2, 1]
+
+
+def test_rank_postings_all_vs_any():
+    postings = {
+        1: TermPostings.from_dict({1: {"content": [0]}, 2: {"content": [0]}}),
+        2: TermPostings.from_dict({2: {"content": [1]}, 3: {"title": [0]}}),
+    }
+    ranker = Ranker(total_docs=10)
+
+    all_docs, all_total = ranker.rank_postings(postings, "all")
+    any_docs, any_total = ranker.rank_postings(postings, "any")
+
+    assert [d for d, _ in all_docs] == [2] and all_total == 1
+    assert sorted(d for d, _ in any_docs) == [1, 2, 3] and any_total == 3
+
+
+def test_rank_postings_top_k_matches_full_ranking():
+    postings = {7: TermPostings.from_dict({
+        d: {"content": list(range(d % 7 + 1))} for d in range(1, 600)
+    })}
+    ranker = Ranker(total_docs=1000, rerank_depth=50)
+
+    full, _ = ranker.rank_postings(postings, "all")
+    top, total = ranker.rank_postings(postings, "all", top_k=10)
+
+    assert total == 599
+    assert top == full[:10]
