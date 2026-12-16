@@ -1,11 +1,14 @@
 
 import streamlit as st
 import json
+import re
 
 from src.document_adder import DocumentAdder
 from src.preprocessing import transform_record
 from src.engine import SearchEngine
 from src.search import MATCH_ALL, MATCH_ANY
+from src.autocomplete import Autocomplete
+
 from frontend.document_store import DocumentStore
 from frontend.results import render_results
 
@@ -35,6 +38,14 @@ def load_document_store():
     return DocumentStore("data/processed/documents.jsonl")
 
 
+@st.cache_resource
+def load_autocomplete(_engine):
+    return Autocomplete(
+        _engine.lexicon,
+        _engine.searcher
+    )
+
+
 # --------------------------------------------------
 # APPLICATION HEADER
 # --------------------------------------------------
@@ -56,6 +67,7 @@ st.divider()
 try:
     engine = load_search_engine()
     document_store = load_document_store()
+    autocomplete = load_autocomplete(engine)
 
 except FileNotFoundError as error:
     st.error(f"Required project files were not found: {error}")
@@ -68,52 +80,120 @@ except Exception as error:
 
 
 # --------------------------------------------------
+# SESSION STATE
+# --------------------------------------------------
+
+if "lcqa_search_output" not in st.session_state:
+    st.session_state["lcqa_search_output"] = None
+
+if "lcqa_query" not in st.session_state:
+    st.session_state["lcqa_query"] = ""
+
+
+# --------------------------------------------------
+# AUTOCOMPLETE CALLBACK
+# --------------------------------------------------
+
+def apply_suggestion(suggestion):
+
+    current_query = st.session_state.get("lcqa_query", "")
+
+    # Replace only the last partially typed word.
+    updated_query = re.sub(
+        r"[a-zA-Z]+$",
+        suggestion,
+        current_query
+    )
+
+    st.session_state["lcqa_query"] = updated_query
+
+
+# --------------------------------------------------
 # SEARCH INPUT
 # --------------------------------------------------
 
 st.subheader("Search")
 
-with st.form("search_form"):
+query = st.text_input(
+    "Enter your question or keywords",
+    placeholder="Example: zakat on gold",
+    key="lcqa_query"
+)
 
-    query = st.text_input(
-        "Enter your question or keywords",
-        placeholder="Example: zakat on gold"
+
+# --------------------------------------------------
+# LIVE AUTOCOMPLETE SUGGESTIONS
+# --------------------------------------------------
+
+suggestions = []
+
+if query.strip():
+
+    suggestions = autocomplete.suggest_last_word(
+        query,
+        limit=5
     )
 
-    col1, col2 = st.columns(2)
 
-    with col1:
-        search_mode = st.selectbox(
-            "Search mode",
-            ["AND (all words)", "OR (any word)"]
-        )
+if suggestions:
 
-    with col2:
-        top_k = st.slider(
-            "Number of results",
-            min_value=1,
-            max_value=100,
-            value=20
-        )
+    st.caption("💡 Suggested searches")
 
-    search_button = st.form_submit_button(
-        "🔍 Search",
-        use_container_width=True
+    suggestion_columns = st.columns(len(suggestions))
+
+    for index, suggestion in enumerate(suggestions):
+
+        with suggestion_columns[index]:
+
+            st.button(
+                suggestion,
+                key=f"autocomplete_suggestion_{index}_{suggestion}",
+                use_container_width=True,
+                on_click=apply_suggestion,
+                args=(suggestion,)
+            )
+
+
+# --------------------------------------------------
+# SEARCH OPTIONS
+# --------------------------------------------------
+
+col1, col2 = st.columns(2)
+
+with col1:
+
+    search_mode = st.selectbox(
+        "Search mode",
+        ["AND (all words)", "OR (any word)"]
     )
+
+with col2:
+
+    top_k = st.slider(
+        "Number of results",
+        min_value=1,
+        max_value=100,
+        value=20
+    )
+
+
+search_button = st.button(
+    "🔍 Search",
+    use_container_width=True,
+    type="primary"
+)
 
 
 # --------------------------------------------------
 # PERFORM SEARCH AND PRESERVE RESULTS
 # --------------------------------------------------
 
-# Initialize session state once
-if "lcqa_search_output" not in st.session_state:
-    st.session_state["lcqa_search_output"] = None
-
-
 if search_button:
 
-    if not query.strip():
+    current_query = st.session_state["lcqa_query"]
+
+    if not current_query.strip():
+
         st.session_state["lcqa_search_output"] = None
         st.warning("Please enter a search query.")
 
@@ -127,18 +207,21 @@ if search_button:
 
         try:
 
-            with st.spinner("Searching the Islamic knowledge database..."):
+            with st.spinner(
+                "Searching the Islamic knowledge database..."
+            ):
 
                 output = engine.search(
-                    query=query,
+                    query=current_query,
                     mode=mode,
                     top_k=top_k
                 )
 
-            # Save search output across Streamlit reruns
+            # Preserve results across Streamlit reruns.
             st.session_state["lcqa_search_output"] = output
 
         except Exception as error:
+
             st.session_state["lcqa_search_output"] = None
             st.error(f"An error occurred during search: {error}")
 
@@ -146,9 +229,6 @@ if search_button:
 # --------------------------------------------------
 # DISPLAY SAVED SEARCH RESULTS
 # --------------------------------------------------
-
-# This runs on every Streamlit rerun.
-# Therefore, pagination does not erase the results.
 
 saved_output = st.session_state["lcqa_search_output"]
 
@@ -175,7 +255,9 @@ tab_json, tab_txt, tab_manual = st.tabs(
 
 
 def add_and_report(document):
+
     try:
+
         result = document_adder.add_document(document)
 
         st.success(
@@ -186,6 +268,7 @@ def add_and_report(document):
         st.write(f"Total documents: {result['total_docs']}")
 
     except Exception as error:
+
         st.error(f"Could not add document: {error}")
 
 
@@ -204,10 +287,13 @@ with tab_json:
     if st.button("Add JSON Document"):
 
         if uploaded_json is None:
+
             st.warning("Please upload a JSON file.")
 
         else:
+
             try:
+
                 raw_text = uploaded_json.getvalue().decode("utf-8")
 
                 if uploaded_json.name.lower().endswith(".jsonl"):
@@ -219,12 +305,14 @@ with tab_json:
                     ]
 
                 else:
+
                     records = json.loads(raw_text)
 
                 if isinstance(records, dict):
                     records = [records]
 
                 if not isinstance(records, list) or len(records) != 1:
+
                     raise ValueError(
                         "Please provide exactly one JSON document."
                     )
@@ -232,11 +320,12 @@ with tab_json:
                 record = records[0]
 
                 if not isinstance(record, dict):
+
                     raise ValueError(
                         "The JSON document must be an object."
                     )
 
-                # Standard project document format
+                # Standard project document format.
                 if all(
                     key in record
                     for key in ["title", "content", "context"]
@@ -249,7 +338,7 @@ with tab_json:
                         "metadata": record.get("metadata", {})
                     }
 
-                # Original LCQA dataset format
+                # Original LCQA dataset format.
                 elif all(
                     key in record
                     for key in ["Question", "Answer", "document"]
@@ -258,6 +347,7 @@ with tab_json:
                     document = transform_record(record, 1)
 
                     if document is None:
+
                         raise ValueError(
                             "The raw LCQA document contains empty required fields."
                         )
@@ -265,11 +355,13 @@ with tab_json:
                     document.pop("doc_id", None)
 
                 else:
+
                     raise ValueError("Unrecognized JSON format.")
 
                 add_and_report(document)
 
             except Exception as error:
+
                 st.error(f"Invalid JSON: {error}")
 
 
@@ -310,6 +402,7 @@ with tab_txt:
         else:
 
             try:
+
                 answer = uploaded_txt.getvalue().decode("utf-8")
 
                 document = {
@@ -325,6 +418,7 @@ with tab_txt:
                 add_and_report(document)
 
             except Exception as error:
+
                 st.error(f"Could not read TXT file: {error}")
 
 
@@ -368,4 +462,3 @@ st.divider()
 st.caption(
     "LCQA-Islamic Search Engine | DSA Project | NUST SEECS"
 )
-
