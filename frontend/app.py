@@ -1,24 +1,36 @@
-
-import streamlit as st
+﻿import streamlit as st
 import json
 
 from src.document_adder import DocumentAdder
 from src.preprocessing import transform_record
-from src.engine import MATCH_HYBRID, MATCH_SEMANTIC, SearchEngine
-from src.search import MATCH_ALL, MATCH_ANY
+from src.engine import SearchEngine
+from src.autocomplete import Autocomplete
+
+from frontend.autocomplete_input import autocomplete_search_input
 from frontend.document_store import DocumentStore
 from frontend.results import render_results
+from frontend.styles import apply_styles
+from frontend.layout import (
+    render_header,
+    render_sidebar,
+    render_section_heading,
+    render_sample_queries,
+    render_empty_state,
+)
 
 
 # --------------------------------------------------
-# PAGE CONFIGURATION
+# PAGE CONFIGURATION & THEME
 # --------------------------------------------------
 
 st.set_page_config(
     page_title="LCQA Islamic Search Engine",
-    page_icon="📖",
+    page_icon="\U0001F4D6",  # open book
     layout="wide"
 )
+
+apply_styles()
+render_header()
 
 
 # --------------------------------------------------
@@ -35,18 +47,12 @@ def load_document_store():
     return DocumentStore("data/processed/documents.jsonl")
 
 
-# --------------------------------------------------
-# APPLICATION HEADER
-# --------------------------------------------------
-
-st.title("📖 LCQA Islamic Search Engine")
-
-st.markdown(
-    "Search Islamic questions, answers, and supporting "
-    "Hadith references using our DSA-based search engine."
-)
-
-st.divider()
+@st.cache_resource
+def load_autocomplete(_engine):
+    return Autocomplete(
+        _engine.lexicon,
+        _engine.searcher
+    )
 
 
 # --------------------------------------------------
@@ -56,6 +62,7 @@ st.divider()
 try:
     engine = load_search_engine()
     document_store = load_document_store()
+    autocomplete = load_autocomplete(engine)
 
 except FileNotFoundError as error:
     st.error(f"Required project files were not found: {error}")
@@ -67,82 +74,116 @@ except Exception as error:
     st.stop()
 
 
+# Sidebar with Search Mode (AND/OR/Hybrid/Semantic), Top-K, and Live Index Stats
+mode, top_k = render_sidebar(engine.info)
+
+
 # --------------------------------------------------
-# SEARCH INPUT
+# SESSION STATE
 # --------------------------------------------------
 
-st.subheader("Search")
+if "lcqa_search_output" not in st.session_state:
+    st.session_state["lcqa_search_output"] = None
 
-with st.form("search_form"):
+if "lcqa_query" not in st.session_state:
+    st.session_state["lcqa_query"] = ""
 
-    query = st.text_input(
+if "lcqa_last_submit_seq" not in st.session_state:
+    st.session_state["lcqa_last_submit_seq"] = 0
+
+if "lcqa_pending_search" not in st.session_state:
+    st.session_state["lcqa_pending_search"] = False
+
+
+# --------------------------------------------------
+# SEARCH INPUT AND LIVE AUTOCOMPLETE (ISOLATED FRAGMENT)
+# --------------------------------------------------
+
+@st.fragment
+def render_search_input_fragment():
+    component_state = st.session_state.get("lcqa_query_component", {})
+    input_state = component_state.get("input_state")
+
+    if isinstance(input_state, dict):
+        active_query = str(
+            input_state.get("query", st.session_state["lcqa_query"])
+        )
+    else:
+        active_query = st.session_state["lcqa_query"]
+
+    suggestions = (
+        autocomplete.suggest_last_word(active_query, limit=5)
+        if active_query.strip()
+        else []
+    )
+
+    query, submit_seq = autocomplete_search_input(
         "Enter your question or keywords",
-        placeholder="Example: zakat on gold"
+        suggestions=suggestions,
+        placeholder="Example: zakat on gold, fasting while travelling, inheritance shares...",
+        default=st.session_state["lcqa_query"],
+        cache_version=len(engine.lexicon.term_to_id),
+        key="lcqa_query_component",
     )
 
-    col1, col2 = st.columns(2)
+    st.session_state["lcqa_query"] = query
 
-    with col1:
-        search_mode = st.selectbox(
-            "Search mode",
-            [
-                "AND (all words)",
-                "OR (any word)",
-                "Hybrid (Lexical + Semantic)",
-                "Semantic (Word2Vec / FastText)",
-            ]
-        )
+    if submit_seq > st.session_state["lcqa_last_submit_seq"]:
+        st.session_state["lcqa_last_submit_seq"] = submit_seq
+        st.session_state["lcqa_pending_search"] = True
+        st.rerun()
 
-    with col2:
-        top_k = st.slider(
-            "Number of results",
-            min_value=1,
-            max_value=100,
-            value=20
-        )
 
-    search_button = st.form_submit_button(
-        "🔍 Search",
-        use_container_width=True
-    )
+render_section_heading(
+    "Search the knowledge base",
+    "Ask a question or enter keywords. Results show the question, the answer and the supporting references."
+)
+
+render_search_input_fragment()
+
+# One-click sample query pills
+clicked_sample = render_sample_queries()
+if clicked_sample:
+    st.session_state["lcqa_query"] = clicked_sample
+    st.session_state["lcqa_query_component"] = {
+        "input_state": {
+            "query": clicked_sample,
+            "submit_seq": st.session_state["lcqa_last_submit_seq"],
+        }
+    }
+    st.session_state["lcqa_pending_search"] = True
+    st.rerun()
+
+search_button = st.button(
+    "Search",
+    use_container_width=True,
+    type="primary"
+)
 
 
 # --------------------------------------------------
 # PERFORM SEARCH AND PRESERVE RESULTS
 # --------------------------------------------------
 
-# Initialize session state once
-if "lcqa_search_output" not in st.session_state:
-    st.session_state["lcqa_search_output"] = None
+submitted_via_enter = st.session_state.pop("lcqa_pending_search", False)
 
+if search_button or submitted_via_enter:
 
-if search_button:
+    current_query = st.session_state["lcqa_query"]
 
-    if not query.strip():
+    if not current_query.strip():
         st.session_state["lcqa_search_output"] = None
         st.warning("Please enter a search query.")
 
     else:
-
-        mode_map = {
-            "AND (all words)": MATCH_ALL,
-            "OR (any word)": MATCH_ANY,
-            "Hybrid (Lexical + Semantic)": MATCH_HYBRID,
-            "Semantic (Word2Vec / FastText)": MATCH_SEMANTIC,
-        }
-        mode = mode_map.get(search_mode, MATCH_ALL)
-
         try:
-
             with st.spinner("Searching the Islamic knowledge database..."):
-
                 output = engine.search(
-                    query=query,
+                    query=current_query,
                     mode=mode,
                     top_k=top_k
                 )
 
-            # Save search output across Streamlit reruns
             st.session_state["lcqa_search_output"] = output
 
         except Exception as error:
@@ -154,17 +195,22 @@ if search_button:
 # DISPLAY SAVED SEARCH RESULTS
 # --------------------------------------------------
 
-# This runs on every Streamlit rerun.
-# Therefore, pagination does not erase the results.
-
 saved_output = st.session_state["lcqa_search_output"]
 
 if saved_output is not None:
+    col_spacer, col_clear = st.columns([6, 1])
+    with col_clear:
+        if st.button("Clear results", key="lcqa_clear_results", use_container_width=True):
+            st.session_state["lcqa_search_output"] = None
+            st.rerun()
 
     render_results(
         saved_output,
         document_store.get_documents
     )
+
+else:
+    render_empty_state()
 
 
 # --------------------------------------------------
@@ -172,7 +218,11 @@ if saved_output is not None:
 # --------------------------------------------------
 
 st.divider()
-st.subheader("Add a New Document")
+render_section_heading(
+    "Add a new document",
+    "Grow the knowledge base with a question, its answer and the supporting context. "
+    "New documents are indexed straight away."
+)
 
 document_adder = DocumentAdder(engine, document_store)
 
@@ -186,11 +236,9 @@ def add_and_report(document):
         result = document_adder.add_document(document)
 
         st.success(
-            f"Document added successfully! Document ID: {result['doc_id']}"
+            f"Document added successfully! Document ID: {result['doc_id']} "
+            f"(+{result['new_terms']} new terms, {result['total_docs']:,} total indexed docs)"
         )
-
-        st.write(f"New terms: {result['new_terms']}")
-        st.write(f"Total documents: {result['total_docs']}")
 
     except Exception as error:
         st.error(f"Could not add document: {error}")
@@ -201,6 +249,18 @@ def add_and_report(document):
 # --------------------------------------------------
 
 with tab_json:
+    st.caption("Upload one document as a .json or .jsonl file, in the format below or in the raw LCQA format.")
+
+    with st.expander("View expected JSON schema"):
+        st.code(
+            '{\n'
+            '  "title": "Nisab threshold for gold zakat",\n'
+            '  "content": "The nisab for gold is 87.48 grams of pure gold.",\n'
+            '  "context": "Classical Islamic jurisprudence measurement.",\n'
+            '  "metadata": {"source": "manual_json"}\n'
+            '}',
+            language="json"
+        )
 
     uploaded_json = st.file_uploader(
         "Choose a JSON or JSONL file",
@@ -208,7 +268,7 @@ with tab_json:
         key="json_upload"
     )
 
-    if st.button("Add JSON Document"):
+    if st.button("Add JSON document"):
 
         if uploaded_json is None:
             st.warning("Please upload a JSON file.")
@@ -218,13 +278,11 @@ with tab_json:
                 raw_text = uploaded_json.getvalue().decode("utf-8")
 
                 if uploaded_json.name.lower().endswith(".jsonl"):
-
                     records = [
                         json.loads(line)
                         for line in raw_text.splitlines()
                         if line.strip()
                     ]
-
                 else:
                     records = json.loads(raw_text)
 
@@ -243,12 +301,10 @@ with tab_json:
                         "The JSON document must be an object."
                     )
 
-                # Standard project document format
                 if all(
                     key in record
                     for key in ["title", "content", "context"]
                 ):
-
                     document = {
                         "title": record["title"],
                         "content": record["content"],
@@ -256,12 +312,10 @@ with tab_json:
                         "metadata": record.get("metadata", {})
                     }
 
-                # Original LCQA dataset format
                 elif all(
                     key in record
                     for key in ["Question", "Answer", "document"]
                 ):
-
                     document = transform_record(record, 1)
 
                     if document is None:
@@ -285,14 +339,17 @@ with tab_json:
 # --------------------------------------------------
 
 with tab_txt:
+    st.caption("Give the question and its supporting context, then upload a text file that holds the answer.")
 
     txt_title = st.text_input(
         "Document title",
+        placeholder="e.g., Difference between Zakat and Sadaqah",
         key="txt_title"
     )
 
     txt_context = st.text_area(
         "Supporting context",
+        placeholder="Enter the Hadith or scholarly reference context...",
         key="txt_context"
     )
 
@@ -302,20 +359,18 @@ with tab_txt:
         key="txt_upload"
     )
 
-    if st.button("Add TXT Document"):
+    if st.button("Add TXT document"):
 
         if (
             not txt_title.strip()
             or not txt_context.strip()
             or uploaded_txt is None
         ):
-
             st.warning(
                 "Please provide a title, context, and TXT file."
             )
 
         else:
-
             try:
                 answer = uploaded_txt.getvalue().decode("utf-8")
 
@@ -343,13 +398,22 @@ with tab_manual:
 
     with st.form("manual_document_form"):
 
-        manual_title = st.text_input("Question / Title")
+        manual_title = st.text_input(
+            "Question / Title",
+            placeholder="e.g., What are the conditions for valid Tayammum?"
+        )
 
-        manual_content = st.text_area("Answer / Content")
+        manual_content = st.text_area(
+            "Answer / Content",
+            placeholder="Write the scholarly answer..."
+        )
 
-        manual_context = st.text_area("Supporting Context")
+        manual_context = st.text_area(
+            "Supporting Context",
+            placeholder="Provide supporting Hadith or Quranic reference..."
+        )
 
-        manual_submit = st.form_submit_button("Add Document")
+        manual_submit = st.form_submit_button("Add document")
 
     if manual_submit:
 
@@ -371,8 +435,7 @@ with tab_manual:
 # --------------------------------------------------
 
 st.divider()
-
-st.caption(
-    "LCQA-Islamic Search Engine | DSA Project | NUST SEECS"
+st.markdown(
+    '<div class="lcqa-footer">LCQA-Islamic Search Engine &bull; DSA Project &bull; NUST SEECS</div>',
+    unsafe_allow_html=True,
 )
-
