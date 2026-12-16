@@ -49,16 +49,18 @@ def render_section_heading(title, description=None):
 
     st.markdown(html, unsafe_allow_html=True)
 
-
 def render_empty_state():
-    """Shown before the first search, so the page never looks unfinished."""
     st.markdown(
-        '<div class="lcqa-empty">'
-        '<p class="lcqa-empty-title">Ask a question to get started</p>'
-        '<p class="lcqa-empty-text">Type a question or a few keywords above, '
-        'or pick one of the sample searches.</p>'
-        '</div>',
-        unsafe_allow_html=True,
+        """
+        <div class="empty-state">
+            <h3>Ask a question to get started</h3>
+            <p>
+                Enter a question or a few keywords above to explore
+                the Islamic knowledge base.
+            </p>
+        </div>
+        """,
+        unsafe_allow_html=True
     )
 
 
