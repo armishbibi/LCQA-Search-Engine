@@ -208,3 +208,9 @@ def test_render_results_ignores_empty_output(results, fake_st):
     results.render_results(None, lambda ids: [])
     results.render_results({"query": "  ", "results": []}, lambda ids: [])
     assert fake_st.log == []
+
+
+def test_get_related_terms_flattens_word2vec_neighbours(results):
+    output = {"related_terms": {"salah": ["namaz", "prayer"], "wudu": ["ablution"]}}
+    assert results.get_related_terms(output) == {"namaz", "prayer", "ablution"}
+    assert results.get_related_terms({}) == set()

@@ -4,7 +4,7 @@ import json
 
 from src.document_adder import DocumentAdder
 from src.preprocessing import transform_record
-from src.engine import SearchEngine
+from src.engine import MATCH_HYBRID, MATCH_SEMANTIC, SearchEngine
 from src.search import MATCH_ALL, MATCH_ANY
 from src.autocomplete import Autocomplete
 
@@ -28,9 +28,23 @@ st.set_page_config(
 # LOAD BACKEND COMPONENTS
 # --------------------------------------------------
 
+SEARCH_MODES = {
+    "AND (all words)": MATCH_ALL,
+    "OR (any word)": MATCH_ANY,
+    "Semantic (meaning, Word2Vec)": MATCH_SEMANTIC,
+    "Hybrid (keywords + meaning)": MATCH_HYBRID,
+}
+
+
 @st.cache_resource
 def load_search_engine():
-    return SearchEngine()
+    engine = SearchEngine()
+    # Warm-up query: loads the first barrel pages and vectors into memory,
+    # so the user's first search is as fast as the rest.
+    engine.search("allah", MATCH_ANY, top_k=1)
+    if engine.semantic_available:
+        engine.search("allah", MATCH_SEMANTIC, top_k=1)
+    return engine
 
 
 @st.cache_resource
@@ -150,8 +164,17 @@ with col1:
 
     search_mode = st.selectbox(
         "Search mode",
-        ["AND (all words)", "OR (any word)"]
+        list(SEARCH_MODES)
     )
+
+    if (
+        SEARCH_MODES[search_mode] in (MATCH_SEMANTIC, MATCH_HYBRID)
+        and not engine.semantic_available
+    ):
+        st.caption(
+            "⚠️ Semantic search is not available: the index was built "
+            "without gensim (use Python 3.13 and rebuild)."
+        )
 
 with col2:
 
@@ -187,11 +210,7 @@ if search_button or submitted_via_enter:
 
     else:
 
-        mode = (
-            MATCH_ALL
-            if search_mode == "AND (all words)"
-            else MATCH_ANY
-        )
+        mode = SEARCH_MODES[search_mode]
 
         try:
 
