@@ -31,6 +31,21 @@ st.set_page_config(
     layout="wide"
 )
 
+from pathlib import Path
+if not Path("indexes/index_info.json").exists():
+    with st.spinner("Downloading dataset and building search index (~3 minutes on first boot)..."):
+        import gzip, shutil, urllib.request
+        from src.build_index import main as run_build_index
+        doc_path = Path("data/processed/documents.jsonl")
+        if not doc_path.exists():
+            doc_path.parent.mkdir(parents=True, exist_ok=True)
+            gz_path = Path("data/processed/documents.jsonl.gz")
+            urllib.request.urlretrieve("https://huggingface.co/datasets/zainabkamal/lcqa-documents/resolve/main/documents.jsonl.gz", gz_path)
+            with gzip.open(gz_path, "rb") as f_in, open(doc_path, "wb") as f_out:
+                shutil.copyfileobj(f_in, f_out)
+            gz_path.unlink(missing_ok=True)
+        run_build_index()
+
 apply_styles()
 render_header()
 
@@ -490,3 +505,5 @@ st.markdown(
     '</div>',
     unsafe_allow_html=True,
 )
+
+
