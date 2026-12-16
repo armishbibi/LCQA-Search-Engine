@@ -37,6 +37,26 @@ from src.tokenizer import tokenize_text
 
 DEFAULT_SUBWORD_BUCKETS = 16384
 
+GENSIM_MISSING_MESSAGE = (
+    "Semantic search is unavailable because gensim is not installed. "
+    "Keyword search still works. To enable it, use Python 3.9-3.13 "
+    "(gensim has no Windows wheel for 3.14 yet), run "
+    "'pip install gensim==4.4.0', then rebuild: python -m src.build_index"
+)
+
+
+class SemanticUnavailableError(RuntimeError):
+    """Raised when semantic search is requested but cannot run."""
+
+
+def gensim_available():
+    """True if gensim can be imported (needed only to train Word2Vec)."""
+    try:
+        import gensim.models  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
 
 def _extract_ngrams(word, min_n=3, max_n=5):
     """Extracts boundary-marked character n-grams for a word."""
@@ -127,7 +147,10 @@ class SemanticIndex:
     # ------------------------------------------------------------------
 
     def _train_word2vec(self, sentences=None, corpus_file=None, workers=1):
-        from gensim.models import Word2Vec
+        try:
+            from gensim.models import Word2Vec
+        except ImportError as error:
+            raise SemanticUnavailableError(GENSIM_MISSING_MESSAGE) from error
 
         model = Word2Vec(
             sentences=sentences,

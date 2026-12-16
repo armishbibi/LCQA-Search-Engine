@@ -7,12 +7,17 @@ import src.build_index as build_index
 from src.engine import MATCH_HYBRID, MATCH_SEMANTIC, SearchEngine
 from src.ranking import Ranker, combine_hybrid_scores
 from src.search import MATCH_ALL, MATCH_ANY, SearchResult
-from src.semantic import SemanticIndex
+from src.semantic import SemanticIndex, gensim_available
 from src.tokenizer import tokenize_document
 
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SAMPLE_PATH = os.path.join(REPO_ROOT, "data", "sample", "sample_documents.jsonl")
+
+# Training Word2Vec needs gensim; keyword-search tests run without it.
+requires_gensim = pytest.mark.skipif(
+    not gensim_available(), reason="gensim is not installed (semantic search optional)"
+)
 
 
 @pytest.fixture
@@ -45,6 +50,7 @@ def sample_docs():
     ]
 
 
+@requires_gensim
 def test_semantic_index_build_and_search(sample_docs):
     sem = SemanticIndex(vector_size=50, epochs=25, seed=42)
     sem.build(sample_docs)
@@ -58,6 +64,7 @@ def test_semantic_index_build_and_search(sample_docs):
     assert multi_results[0][0] == 3
 
 
+@requires_gensim
 def test_semantic_subword_oov_fallback(sample_docs):
     sem = SemanticIndex(vector_size=50, epochs=25, seed=42)
     sem.build(sample_docs)
@@ -72,6 +79,7 @@ def test_semantic_subword_oov_fallback(sample_docs):
     assert results[0][0] == 1
 
 
+@requires_gensim
 def test_semantic_save_load_roundtrip(sample_docs, tmp_path):
     sem = SemanticIndex(vector_size=40, epochs=15, seed=7)
     sem.build(sample_docs)
@@ -86,6 +94,7 @@ def test_semantic_save_load_roundtrip(sample_docs, tmp_path):
     )
 
 
+@requires_gensim
 def test_semantic_incremental_add_document(sample_docs):
     sem = SemanticIndex(vector_size=40, epochs=15, seed=7)
     sem.build(sample_docs)
@@ -129,6 +138,7 @@ def test_combine_hybrid_scores():
     assert [d for d, _ in combined] == [2, 1, 3]
 
 
+@requires_gensim
 def test_engine_semantic_and_hybrid_on_sample_data(tmp_path, monkeypatch):
     os.makedirs(tmp_path, exist_ok=True)
     monkeypatch.setattr(build_index, "DATA_PATH", SAMPLE_PATH)
@@ -163,6 +173,7 @@ def test_engine_semantic_and_hybrid_on_sample_data(tmp_path, monkeypatch):
     assert hyb_multi["time_ms"] < 1500
 
 
+@requires_gensim
 def test_query_latency_benchmark_5000_docs(tmp_path, monkeypatch):
     """
     Verifies single-word (< 500 ms) and 5-word (< 1500 ms) query latency

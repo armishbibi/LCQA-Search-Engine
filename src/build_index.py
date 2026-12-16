@@ -10,6 +10,7 @@ memory. For each document the build:
     3. appends its postings to compact per-term arrays (the inverted index)
     4. records field lengths and metadata for ranking
     5. writes its tokens to a temporary corpus file for Word2Vec
+       (only when gensim is installed; otherwise semantic search is skipped)
 
 Postings are sorted in batches with NumPy and merged into binary barrels, Word2Vec is trained
 from the corpus file, and document vectors are built from the forward index.
@@ -24,6 +25,7 @@ Files written to indexes/:
     index_info.json                 counts and settings
 """
 
+import contextlib
 import json
 import os
 import time
@@ -33,7 +35,7 @@ from src.barrels import MAX_TF, BarrelWriter
 from src.forward_index import ForwardIndexReader, ForwardIndexWriter
 from src.lexicon import Lexicon
 from src.ranking import DocStats
-from src.semantic import SemanticIndex
+from src.semantic import GENSIM_MISSING_MESSAGE, SemanticIndex, gensim_available
 from src.tokenizer import tokenize_document
 
 
@@ -283,6 +285,12 @@ def build_indexes():
     for old in ("forward_index.json", "inverted_index.json", DELTA_FILE):
         _remove(os.path.join(INDEX_PATH, old))
 
+    # Word2Vec needs gensim. Without it the keyword index is still built
+    # and semantic search is marked unavailable.
+    semantic_enabled = gensim_available()
+    if not semantic_enabled:
+        print("WARNING: " + GENSIM_MISSING_MESSAGE)
+
     print("Reading, tokenizing and indexing documents...")
 
     lexicon = Lexicon()
@@ -292,7 +300,13 @@ def build_indexes():
     answer_lengths = {}
     num_documents = 0
 
-    with open(corpus_path, "w", encoding="utf-8") as corpus:
+    corpus_file = (
+        open(corpus_path, "w", encoding="utf-8")
+        if semantic_enabled
+        else contextlib.nullcontext()
+    )
+
+    with corpus_file as corpus:
 
         for document in iter_documents(DATA_PATH, MAX_DOCUMENTS):
 
@@ -308,11 +322,12 @@ def build_indexes():
 
             # Word2Vec training text: question, answer and the start of the
             # supporting passage (keeps training to about a minute)
-            corpus.write(" ".join(
-                tokenized["title"] + tokenized["content"]
-                + tokenized["context"][:SEMANTIC_CONTEXT_WORDS]
-            ))
-            corpus.write("\n")
+            if corpus is not None:
+                corpus.write(" ".join(
+                    tokenized["title"] + tokenized["content"]
+                    + tokenized["context"][:SEMANTIC_CONTEXT_WORDS]
+                ))
+                corpus.write("\n")
 
             num_documents += 1
             if num_documents % 5000 == 0:
@@ -355,19 +370,26 @@ def build_indexes():
             {str(t): int(df) for t, df in enumerate(term_doc_freqs.tolist()) if df}
         ))
 
-    print("Training Word2Vec and building document vectors...")
+    semantic_path = os.path.join(INDEX_PATH, "semantic_index.npz")
 
-    semantic_start = time.perf_counter()
-    semantic_index = SemanticIndex(min_count=SEMANTIC_MIN_COUNT, sg=0)
-    forward_reader = ForwardIndexReader(INDEX_PATH)
-    semantic_index.build_from_files(
-        corpus_path, lexicon, term_doc_freqs, num_documents, forward_reader
-    )
-    forward_reader.close()
-    semantic_index.save(os.path.join(INDEX_PATH, "semantic_index.npz"))
-    _remove(corpus_path)
-    print(f"  Word2Vec vocabulary: {len(semantic_index.word_to_idx)} words "
-          f"({time.perf_counter() - semantic_start:.1f} s)")
+    if semantic_enabled:
+        print("Training Word2Vec and building document vectors...")
+
+        semantic_start = time.perf_counter()
+        semantic_index = SemanticIndex(min_count=SEMANTIC_MIN_COUNT, sg=0)
+        forward_reader = ForwardIndexReader(INDEX_PATH)
+        semantic_index.build_from_files(
+            corpus_path, lexicon, term_doc_freqs, num_documents, forward_reader
+        )
+        forward_reader.close()
+        semantic_index.save(semantic_path)
+        _remove(corpus_path)
+        print(f"  Word2Vec vocabulary: {len(semantic_index.word_to_idx)} words "
+              f"({time.perf_counter() - semantic_start:.1f} s)")
+    else:
+        # An old model would not match the new doc_ids and lexicon
+        _remove(semantic_path)
+        print("Skipped Word2Vec: semantic search is unavailable for this index.")
 
     barrel_sizes = writer.barrel_sizes
 
@@ -378,6 +400,7 @@ def build_indexes():
         "num_barrels": len(writer.barrel_starts),
         "terms_per_barrel": TERMS_PER_BARREL,
         "max_positions_per_barrel": MAX_POSITIONS_PER_BARREL,
+        "semantic_available": semantic_enabled,
     }
 
     with open(os.path.join(INDEX_PATH, "index_info.json"), "w",
@@ -390,6 +413,7 @@ def build_indexes():
     print("Number of barrels:", len(writer.barrel_starts))
     print("Largest barrel (positions):", max(barrel_sizes, default=0))
     print("Smallest barrel (positions):", min(barrel_sizes, default=0))
+    print("Semantic search:", "available" if semantic_enabled else "UNAVAILABLE (gensim missing)")
     print(f"Time taken: {time.perf_counter() - start_time:.1f} s")
 
 
