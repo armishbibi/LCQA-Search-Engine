@@ -1,9 +1,5 @@
 # Islamic QA Search Engine
 
-**Course:** CS-250 – Data Structures and Algorithms  
-**Institution:** NUST SEECS  
-**Project:** Islamic Question Answering Search Engine
-
 ## 1. Overview
 
 The Islamic QA Search Engine searches the 66,087 question-answer documents of the LCQA-Islamic dataset. It supports keyword search (all words or any word), semantic search that understands synonyms and spelling variants, and a hybrid of both.
